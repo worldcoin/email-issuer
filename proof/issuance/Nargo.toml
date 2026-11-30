@@ -1,0 +1,12 @@
+[package]
+name = "google_email_issuance"
+type = "bin"
+authors = ["Email credential PoC"]
+
+[dependencies]
+world_id_components = { path = "../circuit/vendor/world-id-components" }
+email_claims = { path = "../email-claims" }
+rsa = { git = "https://github.com/zkpassport/noir_rsa", tag = "v0.11.0" }
+bignum = { git = "https://github.com/noir-lang/noir-bignum", tag = "v0.10.0" }
+json_parser = { path = "../.tools/noir-json-parser" }
+poseidon2 = { tag = "v0.8.0", git = "https://github.com/TaceoLabs/noir-poseidon", directory = "poseidon2" }

@@ -1,0 +1,9 @@
+[package]
+name = "email_credential"
+type = "bin"
+authors = ["Email credential PoC"]
+
+[dependencies]
+world_id_components = { path = "vendor/world-id-components" }
+poseidon2 = { git = "https://github.com/TaceoLabs/noir-poseidon", tag = "v0.8.0", directory = "poseidon2" }
+email_claims = { path = "../email-claims" }

@@ -1,0 +1,209 @@
+import { afterAll, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { checkPublicInputs } from "../demo/policy";
+import { verifyProof } from "../demo/verification";
+import init, { testInputs } from "../sdk/runtime/email_poc_runtime";
+import { circuitRequest, type Fixture, type LiveProofInputs, type ProofRequest } from "../sdk/types";
+
+const root = resolve(import.meta.dir, "..");
+const cli = join(root, "proof/.tools/bin/provekit-cli");
+const fixture = (await Bun.file(join(root, "artifacts/fixture.json")).json()) as Fixture;
+const wasmBytes = await Bun.file(join(root, "sdk/runtime/email_poc_runtime_bg.wasm")).arrayBuffer();
+await init({ module_or_path: wasmBytes });
+
+const directory = await mkdtemp(join(tmpdir(), "presentation-circuit-"));
+afterAll(() => rm(directory, { recursive: true, force: true }));
+
+const validNow = String(Number(fixture.credential.genesis_issued_at) + 60);
+const expiredNow = String(Number(fixture.credential.expires_at) + 1);
+
+const liveFixture: LiveProofInputs = {
+  email: fixture.email,
+  domain: fixture.domain,
+  schema: fixture.schema,
+  credential: JSON.stringify(fixture.credential),
+  email_salt: fixture.email_salt,
+  domain_salt: fixture.domain_salt,
+  issuer: fixture.issuer,
+  source: "google",
+  binding: "world-id",
+  environment: "staging",
+  factor: fixture.factor,
+  holder_commitment: String(fixture.credential.sub),
+  holder_blinder: BigInt(fixture.factor).toString(),
+  leaf_index: String(fixture.account.leaf_index),
+};
+
+function encodeTomlValue(value: unknown): string {
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(encodeTomlValue).join(", ")}]`;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).map(
+      ([k, v]) => `${k} = ${encodeTomlValue(v)}`,
+    );
+    return `{ ${entries.join(", ")} }`;
+  }
+  throw new Error(`Unsupported TOML witness value: ${String(value)}`);
+}
+
+function toProverToml(witness: Record<string, unknown>): string {
+  const lines: string[] = [];
+  const tables: [string, Record<string, unknown>][] = [];
+  for (const [key, value] of Object.entries(witness)) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      tables.push([key, value as Record<string, unknown>]);
+    } else {
+      lines.push(`${key} = ${encodeTomlValue(value)}`);
+    }
+  }
+  for (const [name, table] of tables) {
+    lines.push("", `[${name}]`);
+    for (const [key, value] of Object.entries(table)) {
+      lines.push(`${key} = ${encodeTomlValue(value)}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+async function proveCircuit(circuit: "email" | "live-email", witness: Record<string, unknown>) {
+  const tag = `${circuit}-${crypto.randomUUID()}`;
+  const witnessPath = join(directory, `${tag}.toml`);
+  const proofPath = join(directory, `${tag}.proof.json`);
+  await Bun.write(witnessPath, toProverToml(witness));
+  const child = Bun.spawn(
+    [
+      cli,
+      "prove",
+      "--prover",
+      join(root, `artifacts/${circuit}.pkp`),
+      "--input",
+      witnessPath,
+      "--out",
+      proofPath,
+    ],
+    { stdout: "ignore", stderr: "pipe" },
+  );
+  const errors = await new Response(child.stderr).text();
+  const status = await child.exited;
+  return { status, proofPath, errors };
+}
+
+function buildWitness(
+  data: Fixture | LiveProofInputs,
+  request: ProofRequest,
+): Record<string, unknown> {
+  const circuitReq = circuitRequest(request, data.email);
+  return JSON.parse(testInputs(JSON.stringify(circuitReq), JSON.stringify(data))) as Record<
+    string,
+    unknown
+  >;
+}
+
+for (const discloseEmail of [false, true]) {
+  const mode = discloseEmail ? "full email" : "domain only";
+
+  test(
+    `fixture presentation circuit proves and verifies (${mode})`,
+    async () => {
+      const request: ProofRequest = {
+        nonce: "123456789",
+        audience: "987654321",
+        now: validNow,
+        domain: fixture.domain,
+        discloseEmail,
+      };
+      const result = await proveCircuit("email", buildWitness(fixture, request));
+      if (result.status !== 0) {
+        throw new Error(`Fixture proof failed: ${result.errors.slice(-2000)}`);
+      }
+      const proof = await Bun.file(result.proofPath).json();
+      await verifyProof(cli, join(root, "artifacts/email.pkv"), proof);
+      const verified = checkPublicInputs(proof, request, {
+        issuer: fixture.issuer,
+        holder: fixture.account_root,
+      });
+      expect(verified).toEqual(
+        discloseEmail
+          ? { valid: true, domain: fixture.domain, email: fixture.email }
+          : { valid: true, domain: fixture.domain },
+      );
+    },
+    60_000,
+  );
+
+  test(
+    `live presentation circuit proves and verifies (${mode})`,
+    async () => {
+      const request: ProofRequest = {
+        nonce: "123456789",
+        audience: "987654321",
+        now: validNow,
+        domain: liveFixture.domain,
+        discloseEmail,
+      };
+      const result = await proveCircuit("live-email", buildWitness(liveFixture, request));
+      if (result.status !== 0) {
+        throw new Error(`Live proof failed: ${result.errors.slice(-2000)}`);
+      }
+      const proof = await Bun.file(result.proofPath).json();
+      await verifyProof(cli, join(root, "artifacts/live-email.pkv"), proof);
+      const verified = checkPublicInputs(proof, request, {
+        issuer: liveFixture.issuer,
+        holder: liveFixture.holder_commitment,
+      });
+      expect(verified).toEqual(
+        discloseEmail
+          ? { valid: true, domain: liveFixture.domain, email: liveFixture.email }
+          : { valid: true, domain: liveFixture.domain },
+      );
+    },
+    60_000,
+  );
+}
+
+test(
+  "presentation circuits reject zero nonce, zero audience, invalid disclosure, and zero leaf index",
+  async () => {
+    const baseRequest: ProofRequest = {
+      nonce: "123456789",
+      audience: "987654321",
+      now: validNow,
+      domain: fixture.domain,
+      discloseEmail: false,
+    };
+
+    const zeroNonce = buildWitness(fixture, { ...baseRequest, nonce: "0" });
+    expect((await proveCircuit("email", zeroNonce)).status).not.toBe(0);
+
+    const zeroAudience = buildWitness(fixture, { ...baseRequest, audience: "0" });
+    expect((await proveCircuit("email", zeroAudience)).status).not.toBe(0);
+
+    const leakedEmail = buildWitness(fixture, baseRequest);
+    (leakedEmail.request as Record<string, unknown>).disclosed_email_len = fixture.email.length;
+    expect((await proveCircuit("email", leakedEmail)).status).not.toBe(0);
+
+    const expired = buildWitness(fixture, {
+      ...baseRequest,
+      now: expiredNow,
+    });
+    expect((await proveCircuit("email", expired)).status).not.toBe(0);
+
+    const zeroLeaf = buildWitness(liveFixture, baseRequest);
+    zeroLeaf.leaf_index = "0";
+    expect((await proveCircuit("live-email", zeroLeaf)).status).not.toBe(0);
+
+    const wrongHolder = buildWitness(liveFixture, baseRequest);
+    wrongHolder.holder_commitment = "0x" + "01".repeat(32);
+    expect((await proveCircuit("live-email", wrongHolder)).status).not.toBe(0);
+  },
+  60_000,
+);

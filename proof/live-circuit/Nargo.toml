@@ -1,0 +1,8 @@
+[package]
+name = "live_email_credential"
+type = "bin"
+authors = ["Email credential PoC"]
+
+[dependencies]
+world_id_components = { path = "../circuit/vendor/world-id-components" }
+email_claims = { path = "../email-claims" }

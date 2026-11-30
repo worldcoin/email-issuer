@@ -1,0 +1,5 @@
+[toolchain]
+profile = "minimal"
+channel = "nightly-2026-11-09"
+
+components = ["rustfmt", "clippy"]

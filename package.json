@@ -1,0 +1,39 @@
+{
+  "name": "@worldcoin/email-credential",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": "./sdk/client.ts",
+    "./types": "./sdk/types.ts",
+    "./prover": "./sdk/prover.ts",
+    "./issuance": "./sdk/issuance.ts",
+    "./verification": "./demo/verification.ts",
+    "./demo": "./demo/server.ts",
+    "./artifacts/*": "./artifacts/*"
+  },
+  "scripts": {
+    "setup": "bun proof/setup.ts",
+    "setup:runtime": "bun proof/setup.ts --runtime-only",
+    "check:artifacts": "bun proof/setup.ts --check",
+    "demo": "bun demo/server.ts",
+    "test": "bun test demo/*.test.ts tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@noir-lang/acvm_js": "1.0.0-beta.26",
+    "@noir-lang/noir_js": "1.0.0-beta.26",
+    "@noir-lang/noirc_abi": "1.0.0-beta.26"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.11",
+    "@types/node": "20.19.25",
+    "jose": "6.2.13",
+    "typescript": "5.9.3"
+  },
+  "files": [
+    "sdk/",
+    "artifacts/",
+    "demo/"
+  ]
+}
