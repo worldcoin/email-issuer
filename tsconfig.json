@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["DOM", "ES2022"],
+    "strict": true,
+    "noEmit": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "skipLibCheck": true,
+    "types": ["bun", "node"]
+  },
+  "include": [
+    "sdk/*.ts",
+    "demo/*.ts",
+    "tests/*.ts",
+    "proof/setup.ts"
+  ]
+}

@@ -1,0 +1,181 @@
+use crate::{credential::SignatureCoords, email::EMAIL_MAX_LEN};
+use ark_babyjubjub::Fq;
+use eddsa_babyjubjub::EdDSAPrivateKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use world_id_primitives::{poseidon, Credential, DomainSeparator, FieldElement};
+
+/// Domain separator for the fixture presentation circuit's authenticator challenge (`b"CARM"`).
+pub(crate) const DS_CREDENTIAL_AUTH: DomainSeparator<3> = DomainSeparator::new(b"CARM");
+
+#[derive(Deserialize)]
+struct WitnessData {
+    binding: Option<String>,
+    issuer: Value,
+    factor: FieldElement,
+    credential: Value,
+    email: String,
+    email_salt: [u8; 32],
+    domain_salt: [u8; 32],
+    holder_commitment: Option<Value>,
+    holder_blinder: Option<Value>,
+    leaf_index: Option<Value>,
+    account_root: Option<Value>,
+    account: Option<Value>,
+    holder_seed: Option<[u8; 32]>,
+}
+
+#[derive(Serialize)]
+struct SignedCredentialWitness {
+    claims: Vec<String>,
+    associated_data_hash: String,
+    genesis_issued_at: String,
+    expires_at: String,
+    sub_blinding_factor: String,
+    id: String,
+    sig: SignatureCoords,
+}
+
+/// Builds the Noir witness map for either the live World ID circuit or the standalone fixture circuit.
+pub fn inputs(request: Value, data: Value) -> Result<Value, String> {
+    let data: WitnessData = serde_json::from_value(data)
+        .map_err(|e| format!("Invalid credential witness data: {e}"))?;
+    let is_live = data.binding.as_deref() == Some("world-id");
+
+    let credential: Credential = if is_live {
+        serde_json::from_str(
+            data.credential
+                .as_str()
+                .ok_or("Missing signed credential")?,
+        )
+    } else {
+        serde_json::from_value(data.credential)
+    }
+    .map_err(|e| e.to_string())?;
+
+    let sig = credential.signature.as_ref().ok_or("Missing signature")?;
+    let signed = SignedCredentialWitness {
+        claims: credential
+            .claims
+            .iter()
+            .map(|x| x.to_u256().to_string())
+            .collect(),
+        associated_data_hash: credential.associated_data_commitment.to_u256().to_string(),
+        genesis_issued_at: credential.genesis_issued_at.to_string(),
+        expires_at: credential.expires_at.to_string(),
+        sub_blinding_factor: data.factor.to_u256().to_string(),
+        id: credential.id.to_string(),
+        sig: SignatureCoords::from(sig),
+    };
+
+    if data.email.len() > EMAIL_MAX_LEN {
+        return Err("Email is too long".into());
+    }
+    let mut email = vec![0_u8; EMAIL_MAX_LEN];
+    email[..data.email.len()].copy_from_slice(data.email.as_bytes());
+
+    if is_live {
+        let holder_commitment = data.holder_commitment.ok_or("Missing holder commitment")?;
+        let holder_blinder = data.holder_blinder.ok_or("Missing holder blinder")?;
+        let leaf_index = data.leaf_index.ok_or("Missing leaf index")?;
+        return Ok(json!({
+            "request": request,
+            "issuer": data.issuer,
+            "holder_commitment": holder_commitment,
+            "holder_blinder": holder_blinder,
+            "leaf_index": leaf_index,
+            "signed": signed,
+            "email": email,
+            "email_len": data.email.len(),
+            "email_salt": data.email_salt,
+            "domain_salt": data.domain_salt,
+        }));
+    }
+
+    let message = poseidon::hash(
+        DS_CREDENTIAL_AUTH,
+        [
+            parse_decimal_field(&request, "nonce")?,
+            parse_decimal_field(&request, "audience")?,
+            parse_decimal_field(&request, "now")?,
+        ],
+    );
+    let holder_seed = data
+        .holder_seed
+        .ok_or("The holder key is missing. Load a new credential.")?;
+    let holder = EdDSAPrivateKey::from_bytes(holder_seed);
+    let mut account = data.account.ok_or("Missing fixture account")?;
+    account["sig"] = serde_json::to_value(SignatureCoords::from(&holder.sign(*message)))
+        .map_err(|e| e.to_string())?;
+    let account_root = data.account_root.ok_or("Missing fixture account root")?;
+
+    Ok(json!({
+        "request": request,
+        "issuer": data.issuer,
+        "account_root": account_root,
+        "account": account,
+        "signed": signed,
+        "email": email,
+        "email_len": data.email.len(),
+        "email_salt": data.email_salt,
+        "domain_salt": data.domain_salt,
+    }))
+}
+
+fn parse_decimal_field(request: &Value, key: &str) -> Result<FieldElement, String> {
+    request[key]
+        .as_str()
+        .ok_or_else(|| format!("Missing {key}"))?
+        .parse::<Fq>()
+        .map(FieldElement::from)
+        .map_err(|_| format!("Invalid {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{credential::issue_credential, fixture::fixture};
+
+    fn sample_request() -> Value {
+        json!({
+            "nonce": "123",
+            "audience": "456",
+            "now": "1794873600",
+            "domain_len": 16,
+            "domain": vec![0_u8; 63],
+            "disclose_email": false,
+            "disclosed_email_len": 0,
+            "disclosed_email": vec![0_u8; 96],
+        })
+    }
+
+    #[test]
+    fn builds_fixture_and_live_witness_inputs() {
+        let fixture_inputs = inputs(sample_request(), fixture()).unwrap();
+        assert!(fixture_inputs["account"]["sig"]["s"].is_string());
+        assert_eq!(fixture_inputs["email_len"], 22);
+
+        let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
+        let factor = FieldElement::from(99_u64);
+        let subject = Credential::compute_sub(1, factor);
+        let issued = issue_credential(
+            &issuer,
+            "alice@example.com",
+            subject,
+            1_794_873_600,
+            [1; 32],
+            [2; 32],
+        )
+        .unwrap();
+        let mut live = serde_json::to_value(issued).unwrap();
+        live["factor"] = json!(factor.to_string());
+        live["holder_commitment"] = json!(format!("0x{:064x}", 123));
+        live["holder_blinder"] = json!("456");
+        live["leaf_index"] = json!("1");
+
+        let live_inputs = inputs(sample_request(), live).unwrap();
+        assert_eq!(live_inputs["leaf_index"], "1");
+        assert_eq!(live_inputs["email_len"], 17);
+        assert!(live_inputs.get("account").is_none());
+    }
+}

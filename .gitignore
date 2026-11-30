@@ -1,0 +1,8 @@
+/.private/
+/.env
+/target/
+/node_modules/
+/proof/.tools/
+**/target/
+/test-results/
+

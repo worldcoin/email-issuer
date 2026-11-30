@@ -1,0 +1,7 @@
+{
+  "name": "email-poc-runtime",
+  "type": "module",
+  "main": "email_poc_runtime.js",
+  "types": "email_poc_runtime.d.ts",
+  "private": true
+}
