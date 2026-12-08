@@ -1,0 +1,9 @@
+.git
+.amp
+.private
+.env
+target
+**/target
+node_modules
+proof/.tools
+test-results

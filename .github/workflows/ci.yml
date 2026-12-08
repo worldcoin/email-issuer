@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test
+    runs-on:
+      group: arc-public-large-amd64-runner
+    steps:
+      - uses: actions/checkout@v4
+
+      # Installs the toolchain pinned in rust-toolchain.toml and caches target/.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      # Pinned sources and provekit-cli; the key changes whenever a pinned version changes.
+      - name: Cache proof tools
+        id: proof-tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            proof/.tools
+            !proof/.tools/provekit/target
+          key: proof-tools-${{ runner.os }}-${{ hashFiles('proof/setup.ts', 'proof/artifacts.json') }}
+
+      - name: Build proof tools
+        if: steps.proof-tools.outputs.cache-hit != 'true'
+        run: bun run setup:tools
+
+      - run: bun install --frozen-lockfile
+      - run: bun run check:artifacts
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: bun run typecheck
+      - run: bun run test
+
+  image:
+    name: Container image
+    runs-on:
+      group: arc-public-large-amd64-runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: email-issuer:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

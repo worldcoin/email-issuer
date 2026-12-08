@@ -15,6 +15,7 @@
   "scripts": {
     "setup": "bun proof/setup.ts",
     "setup:runtime": "bun proof/setup.ts --runtime-only",
+    "setup:tools": "bun proof/setup.ts --tools-only",
     "check:artifacts": "bun proof/setup.ts --check",
     "demo": "bun demo/server.ts",
     "test": "bun test demo/*.test.ts tests/*.test.ts",
