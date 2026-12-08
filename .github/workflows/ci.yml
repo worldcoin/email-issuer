@@ -46,6 +46,9 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: nightly-2026-11-09
+          components: rustfmt, clippy
 
       - name: Cache pinned proof tools
         id: proof-tools
@@ -90,5 +93,6 @@ jobs:
 
       - name: Run TypeScript typecheck and tests
         run: |
+          cargo build --locked --example test-server --example issuance-fixture
           bun run typecheck
-          bun test
+          bun run test
