@@ -43,6 +43,8 @@ if (args.has("--check")) {
 }
 
 const runtimeOnly = args.has("--runtime-only");
+// Fetches pinned sources and builds only provekit-cli; keeps the committed keys and WASM.
+const toolsOnly = args.has("--tools-only");
 
 if (!runtimeOnly) {
   await mkdir(join(tools, "bin"), { recursive: true });
@@ -101,7 +103,7 @@ if (!runtimeOnly) {
   }
 
   await run("rustup", ["toolchain", "install", versions.nativeToolchain, "--profile", "minimal"]);
-  await run("rustup", [
+  if (!toolsOnly) await run("rustup", [
     "toolchain",
     "install",
     versions.wasmToolchain,
@@ -127,6 +129,10 @@ if (!runtimeOnly) {
     join(tools, "provekit"),
   );
   await copyFile(join(tools, "provekit/target/release-fast/provekit-cli"), provekitCli);
+  if (toolsOnly) {
+    console.log("The proof tools are ready. Circuit keys and WASM were not rebuilt.");
+    process.exit(0);
+  }
 
   await run(provekitCli, [
     "prepare",
@@ -270,7 +276,10 @@ function resolveBindgenTarget(): string {
 async function applyVerifiedPatches(filePath: string, patches: readonly [string, string][]) {
   let source = await readFile(filePath, "utf8");
   for (const [before, after] of patches) {
-    if (source.includes(after)) {
+    // When the replacement is a substring of the original (removing a keyword), only the
+    // original's absence shows the patch was applied.
+    const applied = before.includes(after) ? !source.includes(before) : source.includes(after);
+    if (applied) {
       continue;
     }
     if (!source.includes(before)) {
