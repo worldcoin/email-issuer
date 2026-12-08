@@ -1,39 +1,84 @@
 use email_issuer::{
-    requests::Subject,
+    requests::{Subject, Subjects},
     services::{google::GoogleEvidence, issuance::inputs, issuer::Issuer},
+};
+use email_poc_runtime::{
+    CATEGORY_WORK, CREDENTIAL_TTL_SECS, CredentialParams, DEFAULT_WORK_SCHEMA,
 };
 use serde::Deserialize;
 use serde_json::json;
+use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 struct FixtureRequest {
     email: String,
+    #[serde(default)]
+    hd: Option<String>,
     token: String,
     subject: String,
+    #[serde(default)]
+    work_subject: Option<String>,
+    #[serde(default)]
+    school_subject: Option<String>,
+    #[serde(default)]
+    issuer_schema_id: Option<u64>,
+    #[serde(default)]
+    category_mask: Option<u8>,
     verified_at: u64,
+    #[serde(default)]
+    genesis_issued_at: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<u64>,
     modulus: Vec<u8>,
 }
 
 fn main() -> anyhow::Result<()> {
     let request: FixtureRequest = serde_json::from_reader(std::io::stdin())?;
-    let directory = tempfile::tempdir()?;
-    let issuer = Issuer::load(&directory.path().join("issuer-key.json"), true)?;
+    let issuer = Issuer::from_seed(Zeroizing::new([0x42; 32]));
     let subject = Subject::parse(&request.subject)?;
-    let issued = issuer.issue(&request.email, &subject, request.verified_at)?;
+    let subjects = Subjects {
+        work: match &request.work_subject {
+            Some(value) => Some(Subject::parse(value)?),
+            None if request.school_subject.is_none() => Some(subject),
+            None => None,
+        },
+        school: request
+            .school_subject
+            .as_deref()
+            .map(Subject::parse)
+            .transpose()?,
+    };
+    let issued = issuer.issue(
+        &request.email,
+        CredentialParams {
+            issuer_schema_id: request.issuer_schema_id.unwrap_or(DEFAULT_WORK_SCHEMA),
+            subject: subject.as_field(),
+            genesis_issued_at: request.genesis_issued_at.unwrap_or(request.verified_at),
+            expires_at: request
+                .expires_at
+                .unwrap_or(request.verified_at + CREDENTIAL_TTL_SECS),
+            verified_at: request.verified_at,
+            category_mask: request.category_mask.unwrap_or(CATEGORY_WORK),
+        },
+    )?;
 
+    let domain = issued.domain.clone();
     let evidence = GoogleEvidence {
         email: request.email,
+        hd: request.hd.unwrap_or_else(|| domain.clone()),
+        domain,
         token: request.token,
         modulus: request.modulus,
         verified_at: request.verified_at,
     };
     let opening = "0x0000000000000000000000000000000000000000000000000000000000001234";
-    let commitment = email_poc_runtime::issuance_commitment(&issued.credential.credential, opening)
+    let commitment = email_poc_runtime::issuance_commitment(&issued.credential, opening)
         .map_err(anyhow::Error::msg)?;
     let input = inputs(
-        &issued.credential,
+        &issued,
         &evidence,
         [7; 32],
+        &subjects,
         "issuance-test",
         opening,
         &commitment,

@@ -10,16 +10,19 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "email_issuer=info".into()),
         )
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()));
-    // Log collectors in deployments parse one JSON object per line.
-    if std::env::var("LOG_FORMAT").as_deref() == Ok("json") {
-        logs.json().init();
-    } else {
-        logs.init();
+    let format = std::env::var("LOG_FORMAT")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    match format.as_deref() {
+        None | Some("plain") => logs.init(),
+        Some("json") => logs.json().init(),
+        Some(other) => anyhow::bail!("Invalid LOG_FORMAT '{other}'; expected 'plain' or 'json'"),
     }
 
     let config = Config::from_env()?;
     let address = config.listen;
-    let state = AppState::new(config)?;
+    let state = AppState::new(config).await?;
 
     server::run(address, state).await
 }

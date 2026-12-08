@@ -3,35 +3,67 @@ import { createHash, randomBytes } from "node:crypto";
 import { testIssuer } from "./support";
 
 const wallet = "http://localhost:4194/email-poc";
-const app = await testIssuer(4192, wallet);
+const mobileReturn = "worldid://email-callback";
+const WORK_SUB = "0x" + "01".repeat(32);
+const SCHOOL_SUB = "0x" + "02".repeat(32);
+const app = await testIssuer(4192, wallet, undefined, {
+  returnUrls: [wallet, mobileReturn],
+});
 afterAll(app.close);
 
-async function start() {
+async function start(
+  options: {
+    returnUrl?: string;
+    subjects?: { work?: string; school?: string };
+    preferredCategory?: "work" | "school";
+    operation?: "enroll" | "renew" | "reissue";
+    omitOrigin?: boolean;
+  } = {},
+) {
   const verifier = randomBytes(32).toString("base64url");
+  const returnUrl = options.returnUrl ?? wallet;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (!options.omitOrigin) {
+    headers.Origin = new URL(wallet).origin;
+  }
+
   const response = await fetch(`${app.url}/v1/enrollments`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Origin: new URL(wallet).origin,
-    },
+    headers,
     body: JSON.stringify({
-      returnUrl: wallet,
+      provider: "google",
+      returnUrl,
       codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
-      subject: "0x" + "01".repeat(32),
+      subjects: options.subjects ?? { work: WORK_SUB, school: SCHOOL_SUB },
+      ...(options.preferredCategory ? { preferredCategory: options.preferredCategory } : {}),
+      operation: options.operation ?? "enroll",
     }),
   });
-  expect(response.status).toBe(200);
-  const enrollment = (await response.json()) as { id: string; authorizationUrl: string };
-  expect((await fetch(enrollment.authorizationUrl, { redirect: "manual" })).status).toBe(405);
+  expect(response.status).toBe(201);
+  const enrollment = (await response.json()) as {
+    id: string;
+    authorizeUrl: string;
+    expiresAt: string;
+  };
+  expect((await fetch(enrollment.authorizeUrl, { redirect: "manual" })).status).toBe(405);
 
-  const authorization = await fetch(enrollment.authorizationUrl, {
+  const authResponse = await fetch(enrollment.authorizeUrl, {
     method: "POST",
-    body: new URLSearchParams({ verifier }),
-    headers: { Origin: new URL(wallet).origin },
-    redirect: "manual",
+    headers: { Authorization: `Bearer ${verifier}` },
   });
-  const auth = new URL(authorization.headers.get("Location")!);
-  const cookie = authorization.headers.get("Set-Cookie")!.split(";")[0]!;
+  expect(authResponse.status).toBe(200);
+  const { authorizationUrl } = (await authResponse.json()) as {
+    authorizationUrl: string;
+    expiresAt: string;
+  };
+
+  const started = await fetch(authorizationUrl, { redirect: "manual" });
+  expect(started.status).toBe(303);
+  const auth = new URL(started.headers.get("Location")!);
+  const cookie = started.headers.get("Set-Cookie")!.split(";")[0]!;
+
+  // Single-use handoff link cannot be replayed.
+  expect((await fetch(authorizationUrl, { redirect: "manual" })).status).toBe(401);
 
   const callback = (overrides: Record<string, unknown> = {}) => {
     const url = new URL(auth.searchParams.get("redirect_uri")!);
@@ -60,7 +92,7 @@ async function start() {
   return { enrollment, auth, cookie, callback, request };
 }
 
-test("the issuer uses only identity scopes and protects enrollment handoff", async () => {
+test("the issuer uses only identity scopes, protects single-use handoff, and enforces WIP-103 contexts", async () => {
   const flow = await start();
   expect(flow.auth.searchParams.get("scope")).toBe("openid email");
   expect(flow.auth.searchParams.get("access_type")).toBe("online");
@@ -69,7 +101,9 @@ test("the issuer uses only identity scopes and protects enrollment handoff", asy
 
   const before = app.exchanges();
   const noCookie = await fetch(flow.callback(), { redirect: "manual" });
-  expect(noCookie.headers.get("Location")).toBe(`${wallet}?google=failed`);
+  expect(noCookie.headers.get("Location")).toBe(
+    `${wallet}?provider=google&status=failed&error=invalid_oauth_state`,
+  );
 
   const wrongState = flow.callback();
   wrongState.searchParams.set("state", "wrong");
@@ -80,28 +114,62 @@ test("the issuer uses only identity scopes and protects enrollment handoff", asy
     headers: { Cookie: flow.cookie },
     redirect: "manual",
   });
-  expect(success.headers.get("Location")).toBe(`${wallet}?google=ready`);
-  expect(await (await flow.request()).json()).toEqual({ ready: true });
-  expect((await flow.request("", "GET", undefined, "wrong".repeat(12))).status).toBe(400);
+  expect(success.headers.get("Location")).toBe(
+    `${wallet}?provider=google&status=ready&category=work`,
+  );
+  const statusBody = (await (await flow.request()).json()) as Record<string, unknown>;
+  expect(statusBody.status).toBe("ready");
+  expect(statusBody.category).toBe("work");
+  expect(statusBody.categoryMask).toBe(1);
+  expect(statusBody.issuerSchemaId).toBe(65001);
+  expect(statusBody.operation).toBe("enroll");
+  expect((await flow.request("", "GET", undefined, "wrong".repeat(12))).status).toBe(401);
 
-  const challenge = await (await flow.request("/challenge", "POST", {})).json();
+  const challenge = (await (await flow.request("/challenge", "POST")).json()) as {
+    challengeId: string;
+    nonce: string;
+    context: string;
+    operation: string;
+    category: string;
+    issuerSchemaId: number;
+    expiresAt: string;
+  };
   expect(challenge.nonce).toMatch(/^0x[0-9a-f]{64}$/);
-  expect(challenge.context).not.toBe(challenge.nonce);
+  expect(challenge.context).toBe(
+    "0x" + Buffer.from("email-issuer:enroll:v1").toString("hex").padStart(64, "0"),
+  );
+  expect(challenge.category).toBe("work");
+  expect(challenge.issuerSchemaId).toBe(65001);
 
   const replay = await fetch(flow.callback(), {
     headers: { Cookie: flow.cookie },
     redirect: "manual",
   });
-  expect(replay.headers.get("Location")).toEndWith("google=failed");
+  expect(replay.headers.get("Location")).toContain("status=failed");
   expect(app.exchanges()).toBe(before + 1);
 
   const invalid = await flow.request("/credential", "POST", {
-    subject: "0x" + "01".repeat(32),
+    subject: WORK_SUB,
     proof: "AAAA",
   });
   expect(invalid.status).toBe(400);
-  expect(await invalid.text()).toContain("Invalid account proof");
-  expect((await flow.request("/challenge", "POST", {})).status).toBe(400);
+  const invalidBody = (await invalid.json()) as {
+    error: string;
+    message: string;
+    retryable: boolean;
+  };
+  expect(invalidBody.error).toBe("invalid_ownership_proof");
+  expect(invalidBody.retryable).toBe(false);
+
+  // Consumed single-use challenge cannot be reused without requesting a fresh challenge.
+  const withoutNewChallenge = await flow.request("/credential", "POST", {
+    subject: WORK_SUB,
+    proof: "AAAA",
+  });
+  expect(withoutNewChallenge.status).toBe(400);
+  expect(((await withoutNewChallenge.json()) as { error: string }).error).toBe(
+    "challenge_required",
+  );
 });
 
 const invalidGoogleClaims: Record<string, Record<string, unknown>> = {
@@ -114,11 +182,16 @@ const invalidGoogleClaims: Record<string, Record<string, unknown>> = {
   future: { iat: Math.floor(Date.now() / 1000) + 3600 },
   old: { iat: Math.floor(Date.now() / 1000) - 600 },
   unverified: { email_verified: false },
-  external: { email: "owner@external.example" },
+  missing_hd: { email: "owner@acme.example", hd: null },
+  consumer_gmail: { email: "owner@gmail.com", hd: null },
+  consumer_gmail_with_hd: { email: "owner@gmail.com", hd: "gmail.com" },
+  consumer_googlemail: { email: "owner@googlemail.com", hd: "googlemail.com" },
+  not_allowlisted: { email: "owner@unlisted.example", hd: "unlisted.example" },
+  empty_before_plus: { email: "+tag@acme.example", hd: "acme.example" },
   presenter: { azp: "another-client" },
-  malformed: { email: "two@@gmail.com" },
-  length: { email: `${"a".repeat(90)}@gmail.com` },
-  missing: { sub: null },
+  malformed: { email: "two@@acme.example", hd: "acme.example" },
+  length: { email: `${"a".repeat(90)}@acme.example`, hd: "acme.example" },
+  missing_sub: { sub: null },
 };
 
 for (const [name, claims] of Object.entries(invalidGoogleClaims)) {
@@ -128,25 +201,69 @@ for (const [name, claims] of Object.entries(invalidGoogleClaims)) {
       headers: { Cookie: flow.cookie },
       redirect: "manual",
     });
-    expect(response.headers.get("Location")).not.toEndWith("google=ready");
-    expect((await flow.request()).status).toBe(400);
+    const location = response.headers.get("Location")!;
+    expect(location).toContain("status=failed");
+    const status = (await (await flow.request()).json()) as { status: string; error: string };
+    expect(status.status).toBe("failed");
+    if (name === "not_allowlisted") {
+      expect(status.error).toBe("email_not_allowlisted");
+    }
+    if (name === "consumer_gmail" || name === "consumer_googlemail") {
+      expect(status.error).toBe("invalid_email");
+    }
   });
 }
 
-test("accepts a Workspace claim and rejects a forged signature", async () => {
-  const good = await start();
-  const result = await fetch(
-    good.callback({ claims: { email: "Owner+test@EXAMPLE.COM", hd: "workspace.example" } }),
-    { headers: { Cookie: good.cookie }, redirect: "manual" },
+test("auto-routes school emails, handles dual-list preferredCategory, and redirects to mobile schemes", async () => {
+  const autoRouted = await start({
+    returnUrl: mobileReturn,
+    preferredCategory: "work",
+    omitOrigin: true,
+  });
+  const schoolRedirect = await fetch(
+    autoRouted.callback({
+      claims: { email: "Student+Fall@STANFORD.EXAMPLE", hd: "stanford.example" },
+    }),
+    { headers: { Cookie: autoRouted.cookie }, redirect: "manual" },
   );
-  expect(result.headers.get("Location")).toEndWith("google=ready");
+  expect(schoolRedirect.headers.get("Location")).toBe(
+    `${mobileReturn}?provider=google&status=ready&category=school`,
+  );
+  const schoolStatus = (await (await autoRouted.request()).json()) as Record<string, unknown>;
+  expect(schoolStatus.category).toBe("school");
+  expect(schoolStatus.categoryMask).toBe(2);
+  expect(schoolStatus.issuerSchemaId).toBe(65002);
 
+  // Dual-list domain records categoryMask = 3 and honors preferredCategory.
+  const dual = await start({ preferredCategory: "school" });
+  const dualRedirect = await fetch(
+    dual.callback({ claims: { email: "doc@hospital.example", hd: "hospital.example" } }),
+    { headers: { Cookie: dual.cookie }, redirect: "manual" },
+  );
+  expect(dualRedirect.headers.get("Location")).toBe(
+    `${wallet}?provider=google&status=ready&category=school`,
+  );
+  expect(((await (await dual.request()).json()) as { categoryMask: number }).categoryMask).toBe(3);
+
+  // Single-category enrollment rejects mismatched category with &category= hint.
+  const workOnly = await start({ subjects: { work: WORK_SUB } });
+  const mismatch = await fetch(
+    workOnly.callback({ claims: { email: "student@stanford.example", hd: "stanford.example" } }),
+    { headers: { Cookie: workOnly.cookie }, redirect: "manual" },
+  );
+  expect(mismatch.headers.get("Location")).toBe(
+    `${wallet}?provider=google&status=failed&error=category_mismatch&category=school`,
+  );
+
+  // Forged token signature is rejected.
   const bad = await start();
   const forged = await fetch(bad.callback({ forged: true }), {
     headers: { Cookie: bad.cookie },
     redirect: "manual",
   });
-  expect(forged.headers.get("Location")).toEndWith("google=failed");
+  expect(forged.headers.get("Location")).toBe(
+    `${wallet}?provider=google&status=failed&error=provider_error`,
+  );
 });
 
 test("rejects an unapproved return URL and browser origin", async () => {
@@ -162,21 +279,25 @@ test("rejects an unapproved return URL and browser origin", async () => {
       body: JSON.stringify({
         returnUrl,
         codeChallenge: "x".repeat(43),
-        subject: "0x" + "01".repeat(32),
+        subjects: { work: WORK_SUB },
       }),
     });
     expect(response.status).toBe(400);
   }
 });
 
-test("cancelled consent clears the attempt", async () => {
-  const flow = await start();
+test("cancelled consent marks the enrollment failed and redirects cleanly", async () => {
+  const flow = await start({ returnUrl: mobileReturn, omitOrigin: true });
   const callback = flow.callback();
   callback.searchParams.set("error", "access_denied");
   const response = await fetch(callback, {
     headers: { Cookie: flow.cookie },
     redirect: "manual",
   });
-  expect(response.headers.get("Location")).toEndWith("google=cancelled");
-  expect((await flow.request()).status).toBe(400);
+  expect(response.headers.get("Location")).toBe(
+    `${mobileReturn}?provider=google&status=cancelled`,
+  );
+  const status = (await (await flow.request()).json()) as { status: string; error: string };
+  expect(status.status).toBe("failed");
+  expect(status.error).toBe("oauth_cancelled");
 });

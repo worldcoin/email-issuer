@@ -1,113 +1,83 @@
-# Email credential issuer
+# World ID Email Issuer
 
-This Rust axum service issues an email credential to a World ID account on staging. Google confirms the email address. The service checks a World ID ownership proof, signs a credential with a 24-hour expiry, and creates a public zero-knowledge proof that the Google token matches the credential.
+Issues signed World ID 4.0 **Work ID** and **School ID** credentials backed by Google Workspace OIDC verification, WIP-103-001 ownership proofs, and public zero-knowledge issuance proofs.
 
-The issuer does not serve wallet pages or verify application presentations.
+For the authoritative architecture, claim layout, canonicalization policy, reservation lifecycle, and API specification, see the **[Email Credential specification on Notion](https://app.notion.com/p/4168614bdf8c806db872d45f5ff1d261)**.
 
-## Run the issuer
+## Repository layout
+
+- `src/` — Rust/Axum issuer service (`email-issuer`)
+- `proof/` — Noir circuits (`email-claims`, `issuance`, `circuit`, `live-circuit`), Rust/WASM runtime (`proof/runtime`), and artifact integrity manifest (`proof/artifacts.json`)
+- `artifacts/` — Prepared ProveKit proving/verifying keys and deterministic test fixture
+- `sdk/` — TypeScript client, credential decoding/unpacking helpers, and browser prover worker
+- `demo/` — Local demo verifier service and policy tests
+- `Dockerfile` — Multi-stage container image (`distroless/cc-debian12:nonroot`, verifies `proof/artifacts.json` at build time)
+
+## Local development
+
+Install dependencies and build the pinned proof toolchains, circuits, and runtime:
 
 ```sh
 bun install
 bun run setup
+```
+
+To rebuild only the Rust/WASM runtime and fixture after editing `proof/runtime`:
+
+```sh
+bun run setup:runtime
+```
+
+Verify committed circuit and key digests against `proof/artifacts.json`:
+
+```sh
+bun run check:artifacts
+```
+
+## Configuration
+
+Copy `.env.example` to `.env` and fill in at least Google OAuth credentials (`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`) and one domain allowlist source (`ALLOWLIST_PATH`, `ALLOWLIST_JSON`, or `ALLOWLIST_WORK` / `ALLOWLIST_SCHOOL` — mutually exclusive).
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `ENVIRONMENT` | `staging` or `production` (production also requires HTTPS, S3 bucket, and non-empty allowlist) | `staging` |
+| `LISTEN_ADDR` | Bind address | `127.0.0.1:4180` |
+| `PUBLIC_URL` | Public origin (`https://` requires provisioned Google OAuth, signing, and uniqueness keys) | `http://localhost:4180` |
+| `RETURN_URLS` | Comma-separated exact return URLs allowed on `POST /v1/enrollments` (HTTPS, loopback HTTP, or native URI schemes such as `worldid://email-callback`) | `http://localhost:4173/email-poc` |
+| `CORS_ORIGINS` | Additional browser origins permitted for CORS | *(derived from HTTP/HTTPS `RETURN_URLS`)* |
+| `WORLD_ID_GATEWAY_URL` | World ID Registry root-freshness endpoint | `https://gateway.id-infra.worldcoin.dev/is-valid-root` |
+| `ISSUER_SCHEMA_ID_WORK` | Work ID `issuer_schema_id` (decimal or `0x` hex) | `65001` |
+| `ISSUER_SCHEMA_ID_SCHOOL` | School ID `issuer_schema_id` (decimal or `0x` hex) | `65002` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth 2.0 Web client credentials (redirect URI: `${PUBLIC_URL}/v1/google/callback`; required for HTTPS/production) | *(unset on loopback; `/ready` returns 503)* |
+| `ISSUER_SECRET_SIGNING_KEY` | 32-byte hex EdDSA-BabyJubJub signing seed (required for HTTPS/production) | `.private/issuer-key.json` (loopback only) |
+| `UNIQUENESS_KEY` | 32-byte hex HMAC key for staging uniqueness (placeholder until threshold OPRF nodes are provisioned; required for HTTPS/production) | `.private/uniqueness-key.json` (loopback only) |
+| `ISSUANCE_S3_BUCKET` / `ISSUANCE_S3_PREFIX` | S3 bucket and optional key prefix for public issuance proofs (`AWS_ENDPOINT_URL` enables path-style overrides) | `.private/issuances` (staging only) |
+| `ALLOWLIST_PATH` / `ALLOWLIST_JSON` / `ALLOWLIST_WORK` / `ALLOWLIST_SCHOOL` | Mutually exclusive sources for separate `work` and `school` allowlists (consumer `gmail.com` / `googlemail.com` are rejected) | *(empty; `/ready` returns 503)* |
+| `PROVEKIT_CLI`, `OWNERSHIP_KEY`, `ISSUANCE_PROVER`, `ISSUANCE_VERIFIER` | Paths to `provekit-cli` and `.pkp`/`.pkv` artifacts | `proof/.tools/bin/provekit-cli`, `artifacts/*.pk{p,v}` |
+| `LOG_FORMAT` | Log output format (`plain` or `json`; ANSI stripped off-TTY) | `plain` (`json` in container) |
+
+## Running
+
+```sh
 cargo run --locked
 ```
 
-`bun run setup` downloads pinned sources and builds the native ProveKit CLI, the shared proof runtime, the circuit keys, and the browser WASM bindings.
-
-Place a Google OAuth client JSON file at `.private/google-client.json` (use a **Desktop app** client for a local loopback callback, or register the exact callback URL on a web client):
-
-```text
-http://localhost:4180/v1/google/callback
-```
-
-| Setting | Default |
-|---|---|
-| `PRIVATE_DIR` | `.private` |
-| `ISSUER_KEY_FILE` | `$PRIVATE_DIR/issuer-key.json` |
-| `GOOGLE_CLIENT_FILE` | `$PRIVATE_DIR/google-client.json` |
-| `LOG_FORMAT` | plain text; `json` for one JSON object per line |
-| `LISTEN_ADDR` | `127.0.0.1:4180` |
-| `PUBLIC_URL` | `http://localhost:4180` |
-| `OWNERSHIP_KEY` | `artifacts/ownership.pkv` |
-| `ISSUANCE_PROVER` | `artifacts/issuance.pkp` |
-| `ISSUANCE_VERIFIER` | `artifacts/issuance.pkv` |
-| `WALLET_URL` | `http://localhost:4173/email-poc` |
-| `PROVEKIT_CLI` | `proof/.tools/bin/provekit-cli` |
-| `WORLD_ID_GATEWAY_URL` | `https://gateway.id-infra.worldcoin.dev/is-valid-root` |
-
-## Issuer signing key
-
-The issuer key is a JSON array of 32 random bytes. Anyone who holds it can sign credentials that verifiers accept, so treat it as a production secret.
-
-With a loopback `PUBLIC_URL`, the issuer generates a local demo key at `ISSUER_KEY_FILE` if none exists. With an HTTPS `PUBLIC_URL`, the issuer refuses to start unless both `ISSUER_KEY_FILE` and `GOOGLE_CLIENT_FILE` exist. Create a key once with:
+Docker:
 
 ```sh
-bun -e 'console.log(JSON.stringify([...crypto.getRandomValues(new Uint8Array(32))]))'
+docker build -t email-issuer .
+docker run --rm -p 4180:4180 --env-file .env email-issuer
 ```
 
-Rotating or losing this key invalidates every credential it signed, and the schema registration must change to the new public key.
+Health probes: `GET /alive` returns `200 ok`; `GET /ready` returns `200 {"status":"ready"}` when Google OAuth, the allowlist, proof artifacts, and the issuance proof store are ready.
 
-## Wallet API
-
-1. The wallet opens World ID and derives the blinded credential subject. It generates a random 32-byte enrollment secret and sends the subject, the secret's SHA-256 base64url digest, and the approved return URL to `POST /v1/enrollments`.
-2. The service returns an enrollment ID and an authorization URL. The wallet keeps the ID and secret in its tab session.
-3. The wallet submits the secret as a form field to `POST /v1/enrollments/{id}/authorize`. The service checks the wallet `Origin` header and secret, sets a path-scoped `HttpOnly` cookie, and redirects to Google.
-4. Google returns to `GET /v1/google/callback`. The service checks the cookie, state, PKCE verifier, token signature, issuer, audience, authorized presenter, nonce, and token validity times. It redirects to the approved wallet URL with a status query parameter only.
-5. The wallet checks `GET /v1/enrollments/{id}` and requests a binding challenge from `POST /v1/enrollments/{id}/challenge` using `Authorization: Bearer <secret>`.
-6. The wallet creates a World ID ownership proof for the challenge and its blinded subject, then submits `{ subject, proof }` to `POST /v1/enrollments/{id}/credential` with the same bearer secret.
-7. The service consumes the enrollment, verifies the ownership proof and staging registry root, generates and verifies the Google issuance proof, persists the public record, and returns the credential, private claim salts, public record, and commitment opening.
-
-`GET /v1/issuer` returns the issuer public key, schema, environment, and Google client availability. `GET /health` checks liveness.
-
-The email address, credential, and enrollment secret never appear in redirect URLs. Pending email evidence stays in memory for at most five minutes and is zeroized when dropped. Google authorization requests only `openid email` with online access. The issuer accepts verified Gmail addresses or verified addresses with a signed non-empty Workspace `hd` claim, preserving the local part and lowercasing the domain. See [Google's ID token verification rules](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token).
-
-## Public issuance proof
-
-The Google authorization nonce is the base64url encoding of SHA-256 over `world-id/email-issuance/v1`, a random 32-byte enrollment value, and the 32-byte World ID credential subject. Issuance requires a World ID ownership proof for that same subject.
-
-The issuance circuit (`proof/issuance`) checks the RS256 signature against the public Google modulus, the issuer, audience, token validity window, nonce binding, `email_verified`, and Gmail or Workspace `hd` policy. It also checks the credential's email and domain commitments, verification timestamp, 24-hour expiry, subject, and BabyJubJub EdDSA signature. A random field opening hides the credential hash inside a Poseidon2 commitment.
-
-`GET /v1/issuances/{id}` serves the persisted proof record (`proof`, public signing modulus, OAuth client ID, verification timestamp, issuer public key, and credential commitment). It contains no JWT, email address, World ID subject, claim salts, or commitment opening. Witness files are written to a temporary directory, zeroized in memory, and deleted after proving.
-
-Before saving a credential, the wallet recomputes its commitment locally and asks the verifier to check the public issuance record against Google's signing keys.
-
-The issuance circuit supports 2048-bit RSA keys with exponent 65537, decoded headers up to 256 bytes, decoded payloads up to 1024 bytes, and `aud` client IDs up to 119 bytes. The pinned `noir_json_parser` revision is patched during setup to use 16-bit literal offsets, constrained token reconstruction, compact JWT parser bounds (`JSON256b` / `JSON1kbJwt`), and zero-copy non-empty string checks (`assert_nonempty_string`). Both the JSON parser and issuance circuit still require a security audit before production deployment.
-
-## Proofs and wallet storage
-
-The presentation circuits (`proof/circuit` and `proof/live-circuit`) verify the credential signature, schema `65001`, issuer version `1`, expiry, policy `1`, claims, and binding to a fresh account commitment. A separate World ID ownership proof binds that fresh commitment to the verifier's request and a registered staging account.
-
-Email addresses use printable ASCII up to 96 bytes. Domains use lowercase ASCII labels up to 63 bytes. Claim `0` commits to:
-
-```text
-UTF8("world-id/email/v1") || email_salt[32] || email_length_u32_be || UTF8(email)
-```
-
-Claim `1` uses `world-id/domain/v1` and an independent 32-byte salt. Claim `2` stores the verification timestamp (`u64`), claim `3` stores policy ID `1`, and claims `4..14` plus the associated-data commitment are zero. When full-address disclosure is disabled, public email output bytes and length must be zero.
-
-## Demo verifier
-
-With the issuer running:
+## Verification
 
 ```sh
-bun run demo
+cargo test --manifest-path proof/runtime/Cargo.toml
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
+bun run check:artifacts
+bun run typecheck
+bun run test
 ```
-
-The demo verifier listens on `127.0.0.1:4181`. At startup, it reads the issuer public key and Google client ID from `ISSUER_URL` and pins them for the process lifetime. A production relying party must pin trusted issuer keys and schema metadata independently.
-
-The verifier accepts browser requests from `WALLET_ORIGIN` (default `http://localhost:4173`), issues single-use challenges at `POST /api/email-poc/request`, verifies presentation proofs at `POST /api/email-poc/verify`, and verifies public issuance records at `POST /api/email-poc/issuance/verify`.
-
-## Web authenticator integration
-
-> WIP. Will push to a `web-authenticator` branch/fork soon.
-
-```sh
-bun install
-bun run poc
-```
-
-Open <http://localhost:4173/email-poc> to sign in with Google, bind a staging World ID, and test domain-only and full-email presentation proofs.
-
-# Limitations
-
-This prototype does not yet implement Microsoft Entra ID, DKIM, OPRF email uniqueness reservations, credential renewal, an independent acceptance log, private issuance-set inclusion proofs, TEE attestation, or early revocation.

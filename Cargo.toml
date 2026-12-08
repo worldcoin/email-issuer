@@ -6,12 +6,15 @@ publish = false
 
 [dependencies]
 anyhow = "1.0"
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 axum = "0.8.9"
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 base64 = "0.22"
 dotenvy = "0.15"
 email-poc-runtime = { path = "proof/runtime" }
 hex = "0.4"
+hmac = "0.12"
 jsonwebtoken = { version = "=11.1.0", features = ["rust_crypto"] }
 num-bigint = "0.4"
 rand = "0.8"
@@ -24,7 +27,7 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
-time = "0.3"
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = [
     "fs",
     "macros",

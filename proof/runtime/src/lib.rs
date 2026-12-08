@@ -7,22 +7,22 @@ pub mod presentation;
 mod wasm;
 
 pub use credential::{
-    issuance_commitment, issuance_fields, issue_bound, issue_credential, issuer_public,
-    issuer_public_coords, IssuanceWitnessFields, IssuedCredential, PublicKeyCoords,
-    SignatureCoords, CREDENTIAL_TTL_SECS, ISSUANCE_NONCE_DOMAIN, ISSUER_VERSION, POLICY_ID, SCHEMA,
+    decode_credential_base64, issuance_commitment, issuance_fields, issue_credential,
+    CredentialParams, IssuanceWitnessFields, IssuedCredential, PublicKeyCoords, CATEGORY_BOTH,
+    CATEGORY_SCHOOL, CATEGORY_WORK, CREDENTIAL_TTL_SECS, DEFAULT_SCHOOL_SCHEMA,
+    DEFAULT_WORK_SCHEMA, ISSUANCE_NONCE_DOMAIN, POLICY_ID,
 };
-pub use eddsa_babyjubjub::{EdDSAPrivateKey, EdDSAPublicKey, EdDSASignature};
+pub use eddsa_babyjubjub::EdDSAPrivateKey;
 pub use email::{
-    canonicalize_email, claim_bytes, is_valid_domain, validate_canonical_email,
-    DOMAIN_CLAIM_DOMAIN, DOMAIN_MAX_LEN, EMAIL_CLAIM_DOMAIN, EMAIL_MAX_LEN,
+    canonicalize_email, is_consumer_gmail_domain, is_valid_domain, unpack_email_claims,
 };
-pub use fixture::{empty_tree_inclusion, fixture, issue, IssueInput, DOMAIN, EMAIL};
+pub use fixture::{empty_tree_inclusion, fixture};
 pub use ownership::{
-    convert_ownership_proof, ownership_proof, ConvertedOwnershipProof, ProveKitProofJson,
-    WhirR1csProofJson,
+    context_from_label, convert_ownership_proof, ownership_proof, CONTEXT_ENROLL_LABEL,
+    CONTEXT_REISSUE_LABEL, CONTEXT_RENEW_LABEL,
 };
 pub use presentation::inputs;
-pub use world_id_primitives::{FieldElement, TREE_DEPTH};
+pub use world_id_primitives::FieldElement;
 
 #[cfg(test)]
 mod tests {
