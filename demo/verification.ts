@@ -54,26 +54,41 @@ export function decodePublicInputs(
   });
 }
 
+async function runProcess(
+  command: string[],
+  timeoutMs: number,
+  errorMessage: string,
+  stdin?: Blob,
+): Promise<string> {
+  const child = Bun.spawn(command, {
+    stdin,
+    stdout: stdin ? "pipe" : "ignore",
+    stderr: "ignore",
+  });
+  const timer = setTimeout(() => child.kill(), timeoutMs);
+  try {
+    const output = stdin ? await new Response(child.stdout).text() : "";
+    if ((await child.exited) !== 0) {
+      throw new HttpError(400, errorMessage);
+    }
+    return output;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function runRuntime<T>(
   runtime: string,
   command: string,
   input: unknown,
 ): Promise<T> {
-  const child = Bun.spawn([runtime, command], {
-    stdin: new Blob([JSON.stringify(input)]),
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-  const timer = setTimeout(() => child.kill(), RUNTIME_TIMEOUT_MS);
-  try {
-    const output = await new Response(child.stdout).text();
-    if ((await child.exited) !== 0) {
-      throw new HttpError(400, "The credential operation failed.");
-    }
-    return JSON.parse(output) as T;
-  } finally {
-    clearTimeout(timer);
-  }
+  const output = await runProcess(
+    [runtime, command],
+    RUNTIME_TIMEOUT_MS,
+    "The credential operation failed.",
+    new Blob([JSON.stringify(input)]),
+  );
+  return JSON.parse(output) as T;
 }
 
 export async function verifyProof(cli: string, verifier: string, proof: unknown) {
@@ -81,18 +96,11 @@ export async function verifyProof(cli: string, verifier: string, proof: unknown)
   try {
     const file = join(directory, "proof.json");
     await Bun.write(file, JSON.stringify(proof));
-    const child = Bun.spawn([cli, "verify", "--verifier", verifier, "--proof", file], {
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    const timer = setTimeout(() => child.kill(), VERIFY_TIMEOUT_MS);
-    try {
-      if ((await child.exited) !== 0) {
-        throw new HttpError(400, "The cryptographic proof is invalid.");
-      }
-    } finally {
-      clearTimeout(timer);
-    }
+    await runProcess(
+      [cli, "verify", "--verifier", verifier, "--proof", file],
+      VERIFY_TIMEOUT_MS,
+      "The cryptographic proof is invalid.",
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

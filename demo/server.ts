@@ -26,6 +26,7 @@ const MAX_BODY_BYTES = 3_000_000;
 interface PendingVerification {
   challenge: ProofRequest;
   issuer: PublicKeyCoords;
+  issuerSchemaId: number;
   holder: string;
   live: boolean;
 }
@@ -52,16 +53,6 @@ function resolvePort(portOption?: number): number {
     throw new Error("Invalid VERIFIER_PORT.");
   }
   return port;
-}
-
-function randomNonZeroNonce(): string {
-  const bytes = new Uint8Array(16);
-  let value: bigint;
-  do {
-    crypto.getRandomValues(bytes);
-    value = BigInt("0x" + Buffer.from(bytes).toString("hex"));
-  } while (value === 0n);
-  return value.toString();
 }
 
 export async function startVerifier(options: VerifierOptions = {}) {
@@ -107,6 +98,7 @@ export async function startVerifier(options: VerifierOptions = {}) {
     const verified = await verifyIssuance(record, {
       clientId: configured.googleClientId,
       issuer: configured.issuer,
+      allowedSchemaIds: [configured.schemas.work, configured.schemas.school],
       cli,
       verifier: verifierKey("issuance"),
       keys,
@@ -118,6 +110,7 @@ export async function startVerifier(options: VerifierOptions = {}) {
     const input = (await request.json()) as {
       domain?: unknown;
       discloseEmail?: unknown;
+      issuerSchemaId?: unknown;
       accountRoot?: unknown;
       holderCommitment?: unknown;
     };
@@ -136,6 +129,17 @@ export async function startVerifier(options: VerifierOptions = {}) {
     if (!live && input.accountRoot !== fixture.account_root) {
       throw new HttpError(400, "Open your World ID and issue a new email credential.");
     }
+    const allowedLiveSchemas = [configured.schemas.work, configured.schemas.school];
+    let issuerSchemaId = live ? configured.schemas.work : fixture.issuerSchemaId;
+    if (live && input.issuerSchemaId !== undefined) {
+      if (
+        typeof input.issuerSchemaId !== "number" ||
+        !allowedLiveSchemas.includes(input.issuerSchemaId)
+      ) {
+        throw new HttpError(400, "Unsupported email credential schema.");
+      }
+      issuerSchemaId = input.issuerSchemaId;
+    }
 
     const now = Math.floor(Date.now() / 1000);
     for (const [nonce, entry] of requests) {
@@ -147,7 +151,7 @@ export async function startVerifier(options: VerifierOptions = {}) {
       throw new HttpError(429, "Too many active requests. Wait two minutes.");
     }
 
-    const nonce = randomNonZeroNonce();
+    const nonce = BigInt(randomField()).toString();
     const originDigest = await crypto.subtle.digest(
       "SHA-256",
       new TextEncoder().encode(audienceOrigin),
@@ -162,11 +166,13 @@ export async function startVerifier(options: VerifierOptions = {}) {
       now: String(now),
       domain: input.domain,
       discloseEmail: input.discloseEmail,
+      issuerSchemaId,
       ...(live ? { ownershipContext: randomField() } : {}),
     };
     requests.set(nonce, {
       challenge,
       issuer: live ? configured.issuer : fixture.issuer,
+      issuerSchemaId,
       holder,
       live,
     });

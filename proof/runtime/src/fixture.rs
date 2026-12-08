@@ -1,30 +1,15 @@
-use crate::{
-    credential::{PublicKeyCoords, ISSUER_VERSION, POLICY_ID, SCHEMA},
-    email::{claim_bytes, DOMAIN_CLAIM_DOMAIN, EMAIL_CLAIM_DOMAIN},
+use crate::credential::{
+    build_signed_credential, CredentialParams, PublicKeyCoords, CATEGORY_WORK, DEFAULT_WORK_SCHEMA,
 };
 use eddsa_babyjubjub::EdDSAPrivateKey;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use world_id_primitives::{
     poseidon, AuthenticatorPublicKeySet, Credential, FieldElement, MAX_AUTHENTICATOR_KEYS,
     TREE_DEPTH,
 };
 
-pub const EMAIL: &str = "alice@research.example";
-pub const DOMAIN: &str = "research.example";
-
-#[derive(Deserialize)]
-pub struct IssueInput {
-    pub email: String,
-    pub domain: String,
-    pub issuer_seed: [u8; 32],
-    pub holder_seed: [u8; 32],
-    pub factor: FieldElement,
-    pub email_salt: [u8; 32],
-    pub domain_salt: [u8; 32],
-    pub now: u64,
-    pub expires_at: u64,
-}
+const FIXTURE_EMAIL: &str = "alice@research.example";
+const FIXTURE_DOMAIN: &str = "research.example";
 
 /// Computes the Merkle root and sibling path for a single leaf in an otherwise empty depth-30 tree.
 pub fn empty_tree_inclusion(
@@ -48,49 +33,31 @@ pub fn empty_tree_inclusion(
 }
 
 pub fn fixture() -> Value {
-    issue(IssueInput {
-        email: EMAIL.into(),
-        domain: DOMAIN.into(),
-        issuer_seed: [0x42; 32],
-        holder_seed: [0x24; 32],
-        factor: FieldElement::from(123_456_789_u64),
-        email_salt: [17; 32],
-        domain_salt: [29; 32],
-        now: 1_794_873_600,
-        expires_at: 1_924_992_000,
-    })
-}
-
-pub fn issue(input: IssueInput) -> Value {
-    let issuer = EdDSAPrivateKey::from_bytes(input.issuer_seed);
-    let holder = EdDSAPrivateKey::from_bytes(input.holder_seed);
-    let holder_pk = holder.public();
+    let issuer = EdDSAPrivateKey::from_bytes([0x42; 32]);
+    let holder_seed = [0x24; 32];
+    let holder = EdDSAPrivateKey::from_bytes(holder_seed);
+    let factor = FieldElement::from(123_456_789_u64);
     let leaf_index = 1_u64;
+    let now = 1_794_873_600;
 
-    let mut credential = Credential::new()
-        .id(1)
-        .issuer_version(ISSUER_VERSION)
-        .issuer_schema_id(SCHEMA)
-        .subject(Credential::compute_sub(leaf_index, input.factor))
-        .genesis_issued_at(input.now)
-        .expires_at(input.expires_at)
-        .claim(
-            0,
-            &claim_bytes(EMAIL_CLAIM_DOMAIN, &input.email, &input.email_salt),
-        )
-        .expect("email claim is non-empty")
-        .claim(
-            1,
-            &claim_bytes(DOMAIN_CLAIM_DOMAIN, &input.domain, &input.domain_salt),
-        )
-        .expect("domain claim is non-empty");
-    credential.claims[2] = FieldElement::from(input.now);
-    credential.claims[3] = FieldElement::from(POLICY_ID);
-    let credential = credential.sign(&issuer).expect("credential hashes cleanly");
+    let credential = build_signed_credential(
+        &issuer,
+        FIXTURE_EMAIL,
+        CredentialParams {
+            issuer_schema_id: DEFAULT_WORK_SCHEMA,
+            subject: Credential::compute_sub(leaf_index, factor),
+            genesis_issued_at: now,
+            expires_at: 1_924_992_000,
+            verified_at: now,
+            category_mask: CATEGORY_WORK,
+        },
+        Some(1),
+    )
+    .expect("fixture credential signs cleanly");
 
-    let key_set = AuthenticatorPublicKeySet::new(vec![holder_pk]).expect("single key fits key set");
+    let key_set =
+        AuthenticatorPublicKeySet::new(vec![holder.public()]).expect("single key fits key set");
     let (root, siblings) = empty_tree_inclusion(&key_set, leaf_index);
-
     let user_pk: Vec<PublicKeyCoords> = (0..MAX_AUTHENTICATOR_KEYS)
         .map(|index| {
             key_set.get(index).map_or_else(
@@ -104,11 +71,12 @@ pub fn issue(input: IssueInput) -> Value {
         .collect();
 
     json!({
-        "email": input.email,
-        "domain": input.domain,
-        "schema": SCHEMA,
+        "email": FIXTURE_EMAIL,
+        "domain": FIXTURE_DOMAIN,
+        "issuerSchemaId": DEFAULT_WORK_SCHEMA,
+        "categoryMask": CATEGORY_WORK,
         "credential": credential,
-        "factor": input.factor.to_string(),
+        "factor": factor.to_string(),
         "issuer": PublicKeyCoords::from(&issuer.public()),
         "account_root": (*root).to_string(),
         "account": {
@@ -117,8 +85,6 @@ pub fn issue(input: IssueInput) -> Value {
             "leaf_index": leaf_index.to_string(),
             "siblings": siblings.map(|s| (*s).to_string()),
         },
-        "email_salt": input.email_salt,
-        "domain_salt": input.domain_salt,
-        "holder_seed": input.holder_seed,
+        "holder_seed": holder_seed,
     })
 }

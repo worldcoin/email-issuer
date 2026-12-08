@@ -18,6 +18,7 @@ export type GoogleKeyFetcher = (forceRefresh?: boolean) => Promise<GoogleKey[]>;
 export interface TrustedIssuanceVerifier {
   clientId: string;
   issuer: PublicKeyCoords;
+  allowedSchemaIds?: readonly number[];
   cli: string;
   verifier: string;
   keys: GoogleKeyFetcher;
@@ -39,12 +40,15 @@ export async function verifyIssuance(record: IssuanceRecord, trusted: TrustedIss
   }
   const nowSecs = Math.floor(Date.now() / 1000);
   if (
-    record.version !== 1 ||
+    record.version !== 2 ||
     !trusted.clientId ||
-    record.client_id !== trusted.clientId ||
-    !Number.isSafeInteger(record.verified_at) ||
-    record.verified_at <= 0 ||
-    record.verified_at > nowSecs ||
+    record.clientId !== trusted.clientId ||
+    !Number.isSafeInteger(record.verifiedAt) ||
+    record.verifiedAt <= 0 ||
+    record.verifiedAt > nowSecs ||
+    !Number.isSafeInteger(record.issuerSchemaId) ||
+    record.issuerSchemaId <= 0 ||
+    (trusted.allowedSchemaIds && !trusted.allowedSchemaIds.includes(record.issuerSchemaId)) ||
     typeof record.modulus !== "string" ||
     !/^[A-Za-z0-9_-]{342}$/.test(record.modulus)
   ) {
@@ -66,21 +70,18 @@ export async function verifyIssuance(record: IssuanceRecord, trusted: TrustedIss
   const recordIssuerX = parseFieldElement(record.issuer?.x, "credential issuer");
   const recordIssuerY = parseFieldElement(record.issuer?.y, "credential issuer");
 
-  let values: bigint[];
-  try {
-    values = decodePublicInputs(record.proof, "Missing issuance proof inputs.");
-  } catch (error) {
-    if (error instanceof Error && error.message === "Missing issuance proof inputs.") {
-      throw new HttpError(400, error.message);
-    }
-    throw new HttpError(400, "The issuance proof does not match its public statement.");
+  if (recordIssuerX !== expectedIssuerX || recordIssuerY !== expectedIssuerY) {
+    throw new HttpError(400, "Wrong credential issuer.");
   }
+
+  const values = decodePublicInputs(record.proof, "Missing issuance proof inputs.");
 
   const clientIdHash = createHash("sha256").update(trusted.clientId).digest();
   const expected = [
     ...Array.from(modulus, BigInt),
     ...Array.from(clientIdHash, BigInt),
-    BigInt(record.verified_at),
+    BigInt(record.verifiedAt),
+    BigInt(record.issuerSchemaId),
     commitment,
     expectedIssuerX,
     expectedIssuerY,
@@ -90,10 +91,6 @@ export async function verifyIssuance(record: IssuanceRecord, trusted: TrustedIss
     values.some((value, index) => value !== expected[index])
   ) {
     throw new HttpError(400, "The issuance proof does not match its public statement.");
-  }
-
-  if (recordIssuerX !== expectedIssuerX || recordIssuerY !== expectedIssuerY) {
-    throw new HttpError(400, "Wrong credential issuer.");
   }
 
   let keys = await trusted.keys(false);
@@ -140,20 +137,12 @@ export function createGoogleKeyFetcher(
   let cached: { fetchedAt: number; keys: GoogleKey[] } | undefined;
 
   return async (forceRefresh = false): Promise<GoogleKey[]> => {
-    const current = now();
-    if (cached) {
-      const age = current - cached.fetchedAt;
-      if (!forceRefresh && age < ttlMs) {
-        return cached.keys;
-      }
-      if (forceRefresh && age < minRefreshMs) {
-        return cached.keys;
-      }
+    const maxAge = forceRefresh ? minRefreshMs : ttlMs;
+    if (cached && now() - cached.fetchedAt < maxAge) {
+      return cached.keys;
     }
     const keys = await fetchKeys();
     cached = { fetchedAt: now(), keys };
     return keys;
   };
 }
-
-export const googleKeys: GoogleKeyFetcher = createGoogleKeyFetcher();

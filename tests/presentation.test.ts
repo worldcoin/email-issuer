@@ -5,7 +5,13 @@ import { join, resolve } from "node:path";
 import { checkPublicInputs } from "../demo/policy";
 import { verifyProof } from "../demo/verification";
 import init, { testInputs } from "../sdk/runtime/email_poc_runtime";
-import { circuitRequest, type Fixture, type LiveProofInputs, type ProofRequest } from "../sdk/types";
+import {
+  circuitRequest,
+  encodeCredentialBase64,
+  type Fixture,
+  type LiveProofInputs,
+  type ProofRequest,
+} from "../sdk/types";
 
 const root = resolve(import.meta.dir, "..");
 const cli = join(root, "proof/.tools/bin/provekit-cli");
@@ -20,16 +26,17 @@ const validNow = String(Number(fixture.credential.genesis_issued_at) + 60);
 const expiredNow = String(Number(fixture.credential.expires_at) + 1);
 
 const liveFixture: LiveProofInputs = {
+  category: "work",
+  categoryMask: fixture.categoryMask,
+  issuerSchemaId: fixture.issuerSchemaId,
+  environment: "staging",
+  provider: "google",
+  operation: "enroll",
+  binding: "world-id",
   email: fixture.email,
   domain: fixture.domain,
-  schema: fixture.schema,
-  credential: JSON.stringify(fixture.credential),
-  email_salt: fixture.email_salt,
-  domain_salt: fixture.domain_salt,
+  credential: encodeCredentialBase64(new TextEncoder().encode(JSON.stringify(fixture.credential))),
   issuer: fixture.issuer,
-  source: "google",
-  binding: "world-id",
-  environment: "staging",
   factor: fixture.factor,
   holder_commitment: String(fixture.credential.sub),
   holder_blinder: BigInt(fixture.factor).toString(),
@@ -129,6 +136,7 @@ for (const discloseEmail of [false, true]) {
       await verifyProof(cli, join(root, "artifacts/email.pkv"), proof);
       const verified = checkPublicInputs(proof, request, {
         issuer: fixture.issuer,
+        issuerSchemaId: fixture.issuerSchemaId,
         holder: fixture.account_root,
       });
       expect(verified).toEqual(
@@ -158,6 +166,7 @@ for (const discloseEmail of [false, true]) {
       await verifyProof(cli, join(root, "artifacts/live-email.pkv"), proof);
       const verified = checkPublicInputs(proof, request, {
         issuer: liveFixture.issuer,
+        issuerSchemaId: liveFixture.issuerSchemaId,
         holder: liveFixture.holder_commitment,
       });
       expect(verified).toEqual(
@@ -204,6 +213,10 @@ test(
     const wrongHolder = buildWitness(liveFixture, baseRequest);
     wrongHolder.holder_commitment = "0x" + "01".repeat(32);
     expect((await proveCircuit("live-email", wrongHolder)).status).not.toBe(0);
+
+    const wrongSchema = buildWitness(liveFixture, baseRequest);
+    wrongSchema.issuer_schema_id = "65002";
+    expect((await proveCircuit("live-email", wrongSchema)).status).not.toBe(0);
   },
   60_000,
 );

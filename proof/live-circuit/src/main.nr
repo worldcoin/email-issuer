@@ -7,14 +7,13 @@ use world_id_components::{
 fn main(
     request: pub Request,
     issuer: pub PublicKey,
+    issuer_schema_id: pub Field,
     holder_commitment: pub Field,
     leaf_index: Field,
     holder_blinder: Field,
     signed: CredentialInputs,
     email: [u8; EMAIL_MAX],
     email_len: u32,
-    email_salt: [u8; 32],
-    domain_salt: [u8; 32],
 ) {
     assert(request.nonce != 0, "nonce must not be zero");
     assert(request.audience != 0, "audience must not be zero");
@@ -24,5 +23,5 @@ fn main(
         credential::compute_sub(leaf_index, holder_blinder) == holder_commitment,
         "wrong holder commitment",
     );
-    verify(request, issuer, leaf_index, signed, email, email_len, email_salt, domain_salt);
+    verify(request, issuer, issuer_schema_id, leaf_index, signed, email, email_len);
 }

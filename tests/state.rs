@@ -1,28 +1,57 @@
 use axum::http::StatusCode;
 use email_issuer::{
     Config,
-    requests::Subject,
+    config::{parse_hex_key_32, parse_u64_dec_or_hex},
+    requests::{Category, Environment, Operation, Provider, Subject, Subjects},
     services::{
-        google::{GoogleError, GoogleEvidence, canonicalize_google_email, is_valid_domain},
+        allowlist::Allowlist,
+        google::{GoogleError, GoogleEvidence, canonicalize_google_email},
         issuance::{compute_barrett_redc, inputs},
         issuer::Issuer,
-        sessions::{MAX_ACTIVE_SESSIONS, Sessions, digest, random_field, random_token},
+        reservations::{EmailUniqueness, KeyedHashUniqueness, Reservations},
+        sessions::{
+            EnrollmentStatusView, MAX_ACTIVE_SESSIONS, Sessions, digest, random_field, random_token,
+        },
     },
 };
+use email_poc_runtime::{
+    CATEGORY_BOTH, CATEGORY_SCHOOL, CATEGORY_WORK, CREDENTIAL_TTL_SECS, CredentialParams,
+    DEFAULT_SCHOOL_SCHEMA, DEFAULT_WORK_SCHEMA, POLICY_ID, decode_credential_base64,
+    is_valid_domain, unpack_email_claims,
+};
 use std::{path::PathBuf, thread, time::Duration};
+use zeroize::Zeroizing;
 
 fn sample_subject() -> Subject {
     Subject::parse(&format!("0x{:064x}", 1)).unwrap()
 }
 
+fn sample_subjects() -> Subjects {
+    Subjects {
+        work: Some(sample_subject()),
+        school: Some(Subject::parse(&format!("0x{:064x}", 2)).unwrap()),
+    }
+}
+
 fn valid_config() -> Config {
     Config {
+        environment: Environment::Staging,
         listen: "127.0.0.1:4180".parse().unwrap(),
         public_url: "http://localhost:4180".parse().unwrap(),
-        wallet_url: "http://localhost:4173/email-poc".parse().unwrap(),
+        return_urls: vec!["http://localhost:4173/email-poc".parse().unwrap()],
+        cors_origins: Vec::new(),
         gateway_url: "https://gateway.id-infra.worldcoin.dev/is-valid-root"
             .parse()
             .unwrap(),
+        work_schema_id: DEFAULT_WORK_SCHEMA,
+        school_schema_id: DEFAULT_SCHOOL_SCHEMA,
+        google_client: None,
+        issuer_secret_signing_key: None,
+        uniqueness_key: None,
+        issuance_s3_bucket: None,
+        issuance_s3_prefix: String::new(),
+        issuance_s3_path_style: false,
+        allowlist: Allowlist::from_domains(&["acme.example"], &["stanford.example"]).unwrap(),
         private_dir: PathBuf::from(".private"),
         provekit_cli: PathBuf::from("proof/.tools/bin/provekit-cli"),
         ownership_key: PathBuf::from("artifacts/ownership.pkv"),
@@ -35,48 +64,133 @@ fn valid_config() -> Config {
 fn enrollment_requires_the_original_secret_and_expires() {
     let mut sessions = Sessions::with_ttl(Duration::from_millis(20));
     let secret = random_token();
-    let id = sessions.create(digest(&secret), sample_subject()).unwrap();
+    let return_url = "worldid://email-callback".parse().unwrap();
+    let (id, _) = sessions
+        .create(
+            digest(&secret),
+            return_url,
+            Provider::Google,
+            sample_subjects(),
+            None,
+            Operation::Enroll,
+        )
+        .unwrap();
     assert!(sessions.authenticate(&id, &secret).is_ok());
-    assert!(sessions.authenticate(&id, &random_token()).is_err());
+    assert_eq!(
+        sessions
+            .authenticate(&id, &random_token())
+            .err()
+            .unwrap()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
 
     thread::sleep(Duration::from_millis(30));
-    assert!(sessions.authenticate(&id, &secret).is_err());
+    assert_eq!(
+        sessions.authenticate(&id, &secret).err().unwrap().status,
+        StatusCode::NOT_FOUND
+    );
     assert!(sessions.is_empty());
+}
+
+#[test]
+fn handoff_token_expires_and_cannot_be_replayed() {
+    let mut sessions = Sessions::with_ttls(Duration::from_secs(60), Duration::from_millis(20));
+    let secret = random_token();
+    let (id, _) = sessions
+        .create(
+            digest(&secret),
+            "worldid://email-callback".parse().unwrap(),
+            Provider::Google,
+            sample_subjects(),
+            None,
+            Operation::Enroll,
+        )
+        .unwrap();
+    let (token, _) = sessions.issue_handoff(&id, &secret).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    let err = sessions.consume_handoff(&id, &token).err().unwrap();
+    assert_eq!(err.code, "handoff_token_expired");
 }
 
 #[test]
 fn enrollment_capacity_recovers_after_expiry() {
     let mut sessions = Sessions::with_ttl(Duration::from_millis(20));
+    let return_url: url::Url = "http://localhost:4173/email-poc".parse().unwrap();
     for _ in 0..MAX_ACTIVE_SESSIONS {
         assert!(
             sessions
-                .create(digest(&random_token()), sample_subject())
+                .create(
+                    digest(&random_token()),
+                    return_url.clone(),
+                    Provider::Google,
+                    sample_subjects(),
+                    None,
+                    Operation::Enroll,
+                )
                 .is_ok()
         );
     }
-    let overflow = sessions.create(digest(&random_token()), sample_subject());
-    assert_eq!(overflow.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    let overflow = sessions.create(
+        digest(&random_token()),
+        return_url.clone(),
+        Provider::Google,
+        sample_subjects(),
+        None,
+        Operation::Enroll,
+    );
+    assert_eq!(overflow.unwrap_err().status, StatusCode::TOO_MANY_REQUESTS);
 
     thread::sleep(Duration::from_millis(30));
     assert!(
         sessions
-            .create(digest(&random_token()), sample_subject())
+            .create(
+                digest(&random_token()),
+                return_url.clone(),
+                Provider::Google,
+                sample_subjects(),
+                None,
+                Operation::Enroll,
+            )
             .is_ok()
     );
-    assert!(sessions.create("invalid".into(), sample_subject()).is_err());
+    assert!(
+        sessions
+            .create(
+                "invalid".into(),
+                return_url,
+                Provider::Google,
+                sample_subjects(),
+                None,
+                Operation::Enroll,
+            )
+            .is_err()
+    );
 }
 
 #[test]
 fn in_flight_oauth_exchange_preserves_polling_and_blocks_replay() {
     let mut sessions = Sessions::default();
     let secret = random_token();
-    let id = sessions.create(digest(&secret), sample_subject()).unwrap();
+    let (id, _) = sessions
+        .create(
+            digest(&secret),
+            "http://localhost:4173/email-poc".parse().unwrap(),
+            Provider::Google,
+            sample_subjects(),
+            None,
+            Operation::Enroll,
+        )
+        .unwrap();
+
+    let (token, _) = sessions.issue_handoff(&id, &secret).unwrap();
+    assert!(sessions.issue_handoff(&id, &secret).is_err());
 
     let (state, cookie) = {
-        let attempt = sessions.begin_authorization(&id, &secret).unwrap();
+        let attempt = sessions.consume_handoff(&id, &token).unwrap();
         (attempt.state.clone(), attempt.cookie.clone())
     };
-    assert!(sessions.begin_authorization(&id, &secret).is_err());
+    assert!(sessions.consume_handoff(&id, &token).is_err());
 
     // Unauthenticated callbacks must not consume the pending OAuth attempt.
     assert!(sessions.take_authorizing_attempt(&state, None).is_none());
@@ -86,19 +200,217 @@ fn in_flight_oauth_exchange_preserves_polling_and_blocks_replay() {
             .is_none()
     );
 
-    let (taken_id, _attempt) = sessions
+    let taken = sessions
         .take_authorizing_attempt(&state, Some(&cookie))
         .expect("matching callback takes attempt");
-    assert_eq!(taken_id, id);
+    assert_eq!(taken.id, id);
 
-    // While token exchange is in flight, wallet polling still succeeds (`ready: false`)
-    // and duplicate callbacks cannot take the attempt again.
-    assert!(!sessions.is_ready(&id, &secret).unwrap());
+    // While token exchange is in flight, polling reports authorizing and replay fails.
+    assert!(matches!(
+        sessions.status(&id, &secret).unwrap(),
+        EnrollmentStatusView::Authorizing { .. }
+    ));
     assert!(
         sessions
             .take_authorizing_attempt(&state, Some(&cookie))
             .is_none()
     );
+}
+
+#[test]
+fn wip103_operation_contexts_are_distinct_and_deterministic() {
+    let enroll = Operation::Enroll.context_field();
+    let renew = Operation::Renew.context_field();
+    let reissue = Operation::Reissue.context_field();
+    assert_ne!(enroll, renew);
+    assert_ne!(enroll, reissue);
+    assert_ne!(renew, reissue);
+    assert_eq!(enroll, Operation::Enroll.context_field());
+}
+
+#[test]
+fn allowlist_supports_dual_lists_auto_routing_hd_pinning_and_blocks_gmail() {
+    assert!(Allowlist::from_domains(&["gmail.com"], &[]).is_err());
+    assert!(Allowlist::from_domains(&[], &["googlemail.com"]).is_err());
+
+    let allowlist = Allowlist::from_json(
+        r#"{
+            "work": [
+                { "domain": "acme.example", "organization": "Acme Corp" },
+                { "domain": "hospital.example", "organization": "University Hospital" },
+                { "domain": "sub.corp.example", "hd": "corp.example", "organization": "Corp" }
+            ],
+            "school": [
+                { "domain": "stanford.example", "organization": "Stanford" },
+                { "domain": "hospital.example", "organization": "Medical School" }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    // Auto-route school-only email even when caller preferred work.
+    let school = allowlist
+        .resolve("stanford.example", "stanford.example", Some(Category::Work))
+        .unwrap();
+    assert_eq!(school.category, Category::School);
+    assert_eq!(school.category_mask, CATEGORY_SCHOOL);
+    assert_eq!(school.organization.as_deref(), Some("Stanford"));
+
+    // Dual-list domain records bitmask = 3 and honors preferredCategory.
+    let dual_school = allowlist
+        .resolve(
+            "hospital.example",
+            "hospital.example",
+            Some(Category::School),
+        )
+        .unwrap();
+    assert_eq!(dual_school.category, Category::School);
+    assert_eq!(dual_school.category_mask, CATEGORY_BOTH);
+    assert_eq!(dual_school.organization.as_deref(), Some("Medical School"));
+
+    let dual_default = allowlist
+        .resolve("hospital.example", "hospital.example", None)
+        .unwrap();
+    assert_eq!(dual_default.category, Category::Work);
+    assert_eq!(dual_default.category_mask, CATEGORY_BOTH);
+
+    // Pinned `hd` enforces tenant match.
+    assert!(
+        allowlist
+            .resolve("sub.corp.example", "corp.example", None)
+            .is_some()
+    );
+    assert!(
+        allowlist
+            .resolve("sub.corp.example", "other.example", None)
+            .is_none()
+    );
+
+    // Unlisted domains and consumer Gmail are rejected.
+    assert!(
+        allowlist
+            .resolve("unknown.example", "unknown.example", None)
+            .is_none()
+    );
+    assert!(allowlist.resolve("gmail.com", "gmail.com", None).is_none());
+}
+
+#[test]
+fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
+    let uniqueness = KeyedHashUniqueness::from_key(Zeroizing::new([0x55; 32]));
+    let u = uniqueness.evaluate("alice@acme.example").unwrap();
+    let sub_a = [1_u8; 32];
+    let sub_b = [2_u8; 32];
+    let t0 = 1_794_873_600_u64;
+
+    let mut reservations = Reservations::default();
+
+    // Renew/reissue before enroll -> 404 reservation_not_found.
+    assert_eq!(
+        reservations
+            .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Renew, t0)
+            .unwrap_err()
+            .code,
+        "reservation_not_found"
+    );
+    assert_eq!(
+        reservations
+            .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Reissue, t0)
+            .unwrap_err()
+            .code,
+        "reservation_not_found"
+    );
+
+    // Pending lease blocks concurrent enrollments and rolls back cleanly on failure.
+    let failed_lease = reservations
+        .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0)
+        .unwrap();
+    assert_eq!(
+        reservations
+            .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0)
+            .unwrap_err()
+            .code,
+        "issuance_in_progress"
+    );
+    assert_eq!(
+        reservations
+            .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, t0)
+            .unwrap_err()
+            .code,
+        "email_already_claimed"
+    );
+    reservations.rollback(&failed_lease);
+    assert!(reservations.is_empty());
+
+    // Commit enroll for sub_a on work schema.
+    let enroll_lease = reservations
+        .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0)
+        .unwrap();
+    assert_eq!(enroll_lease.genesis_issued_at, t0);
+    assert_eq!(enroll_lease.expires_at, t0 + CREDENTIAL_TTL_SECS);
+    reservations.commit(&enroll_lease);
+
+    // Same email on school schema has an independent namespace.
+    let school_lease = reservations
+        .begin(u, DEFAULT_SCHOOL_SCHEMA, &sub_b, Operation::Enroll, t0)
+        .unwrap();
+    reservations.commit(&school_lease);
+
+    // Duplicate enroll on work schema rejects both same and different subjects.
+    assert_eq!(
+        reservations
+            .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0 + 10)
+            .unwrap_err()
+            .code,
+        "email_already_enrolled"
+    );
+    assert_eq!(
+        reservations
+            .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, t0 + 10)
+            .unwrap_err()
+            .code,
+        "email_already_claimed"
+    );
+
+    // Reissue preserves BOTH genesis_issued_at and expires_at.
+    let t1 = t0 + 10_000;
+    let reissue_lease = reservations
+        .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Reissue, t1)
+        .unwrap();
+    assert_eq!(reissue_lease.genesis_issued_at, t0);
+    assert_eq!(reissue_lease.expires_at, t0 + CREDENTIAL_TTL_SECS);
+    reservations.commit(&reissue_lease);
+
+    // Renew rollback restores prior active reservation cleanly.
+    let t2 = t0 + 50_000;
+    let aborted_renew = reservations
+        .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Renew, t2)
+        .unwrap();
+    assert_eq!(aborted_renew.genesis_issued_at, t0);
+    assert_eq!(aborted_renew.expires_at, t2 + CREDENTIAL_TTL_SECS);
+    reservations.rollback(&aborted_renew);
+
+    let check_reissue = reservations
+        .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Reissue, t2)
+        .unwrap();
+    assert_eq!(check_reissue.expires_at, t0 + CREDENTIAL_TTL_SECS);
+    reservations.commit(&check_reissue);
+
+    // Committed renew preserves genesis_issued_at and extends expires_at.
+    let renew_lease = reservations
+        .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Renew, t2)
+        .unwrap();
+    assert_eq!(renew_lease.genesis_issued_at, t0);
+    assert_eq!(renew_lease.expires_at, t2 + CREDENTIAL_TTL_SECS);
+    reservations.commit(&renew_lease);
+
+    // After expiry, reservation is purged and sub_b can claim with fresh genesis.
+    let t_expired = t2 + CREDENTIAL_TTL_SECS;
+    let reassigned = reservations
+        .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, t_expired)
+        .unwrap();
+    assert_eq!(reassigned.genesis_issued_at, t_expired);
+    reservations.commit(&reassigned);
 }
 
 #[test]
@@ -109,7 +421,6 @@ fn subject_validation_enforces_canonical_nonzero_field_elements() {
     let parsed = Subject::parse(&format!("0x{:064x}", 1)).unwrap();
     assert!(!format!("{parsed:?}").contains(&format!("{:064x}", 1)));
     assert!(Subject::parse(&random_field()).is_ok());
-
     assert!(Subject::parse(max_valid).is_ok());
 
     for invalid in [
@@ -128,58 +439,75 @@ fn subject_validation_enforces_canonical_nonzero_field_elements() {
 }
 
 #[test]
-fn config_validation_accepts_https_and_loopback_only() {
+fn config_validation_supports_mobile_schemes_hex_schemas_and_production_guards() {
+    assert_eq!(parse_u64_dec_or_hex("65001").unwrap(), 65_001);
+    assert_eq!(parse_u64_dec_or_hex("0x2457").unwrap(), 9_303);
+    assert_eq!(
+        *parse_hex_key_32(&format!("0x{}", "ab".repeat(32))).unwrap(),
+        [0xab; 32]
+    );
+    assert!(parse_hex_key_32("abcd").is_err());
+
     let base = valid_config();
     assert!(base.validate().is_ok());
 
-    for valid_wallet in [
+    for valid_return in [
         "http://127.0.0.1:4173/email-poc",
         "http://[::1]:4173/email-poc",
         "https://wallet.world.org/email-poc",
+        "worldid://email-callback",
+        "org.world.app://oauth/email",
     ] {
         let cfg = Config {
-            wallet_url: valid_wallet.parse().unwrap(),
+            return_urls: vec![valid_return.parse().unwrap()],
             ..valid_config()
         };
-        assert!(cfg.validate().is_ok(), "expected valid URL: {valid_wallet}");
+        assert!(cfg.validate().is_ok(), "expected valid URL: {valid_return}");
     }
 
-    for invalid_wallet in [
+    for invalid_return in [
         "http://wallet.world.org/email-poc",
         "https://wallet.world.org/email-poc?foo=bar",
         "https://wallet.world.org/email-poc#frag",
         "https://user:pass@wallet.world.org/email-poc",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "file:///etc/passwd",
+        "worldid://email-callback?x=1",
     ] {
         let cfg = Config {
-            wallet_url: invalid_wallet.parse().unwrap(),
+            return_urls: vec![invalid_return.parse().unwrap()],
             ..valid_config()
         };
         assert!(
             cfg.validate().is_err(),
-            "expected invalid URL: {invalid_wallet}"
+            "expected invalid URL: {invalid_return}"
         );
     }
 
-    let non_origin_public = Config {
-        public_url: "https://issuer.world.org/subpath".parse().unwrap(),
+    // Duplicate schema IDs are rejected.
+    let dup_schema = Config {
+        school_schema_id: DEFAULT_WORK_SCHEMA,
         ..valid_config()
     };
-    assert!(non_origin_public.validate().is_err());
+    assert!(dup_schema.validate().is_err());
 
-    for invalid_gateway in [
-        "http://gateway.world.org/is-valid-root",
-        "https://gateway.world.org/is-valid-root?root=1",
-        "https://user:pass@gateway.world.org/is-valid-root",
-    ] {
-        let cfg = Config {
-            gateway_url: invalid_gateway.parse().unwrap(),
-            ..valid_config()
-        };
-        assert!(
-            cfg.validate().is_err(),
-            "expected invalid gateway URL: {invalid_gateway}"
-        );
-    }
+    // Production refuses auto-generated keys, local storage, or HTTP public URL.
+    let insecure_prod = Config {
+        environment: Environment::Production,
+        ..valid_config()
+    };
+    assert!(insecure_prod.validate().is_err());
+
+    let valid_prod = Config {
+        environment: Environment::Production,
+        public_url: "https://email-issuer.world.org".parse().unwrap(),
+        issuer_secret_signing_key: Some(Zeroizing::new([1; 32])),
+        uniqueness_key: Some(Zeroizing::new([2; 32])),
+        issuance_s3_bucket: Some("world-email-issuances-prod".into()),
+        ..valid_config()
+    };
+    assert!(valid_prod.validate().is_ok());
 }
 
 #[test]
@@ -189,28 +517,39 @@ fn issuance_inputs_validate_modulus_and_token_format() {
     let redc = compute_barrett_redc(&modulus).unwrap();
     assert_eq!(redc.len(), 18);
 
-    let short_modulus = vec![0xff; 128];
-    assert!(compute_barrett_redc(&short_modulus).is_err());
-    let leading_zero = vec![0x00; 256];
-    assert!(compute_barrett_redc(&leading_zero).is_err());
+    assert!(compute_barrett_redc(&[0xff; 128]).is_err());
+    assert!(compute_barrett_redc(&[0x00; 256]).is_err());
 
-    let directory = tempfile::tempdir().unwrap();
-    let issuer = Issuer::load(directory.path()).unwrap();
+    let issuer = Issuer::from_seed(Zeroizing::new([0x42; 32]));
     let subject = sample_subject();
+    let now = 1_794_873_600;
     let issued = issuer
-        .issue("alice@gmail.com", &subject, 1_794_873_600)
+        .issue(
+            "alice@acme.example",
+            CredentialParams {
+                issuer_schema_id: DEFAULT_WORK_SCHEMA,
+                subject: subject.as_field(),
+                genesis_issued_at: now,
+                expires_at: now + CREDENTIAL_TTL_SECS,
+                verified_at: now,
+                category_mask: CATEGORY_WORK,
+            },
+        )
         .unwrap();
     let bad_evidence = GoogleEvidence {
-        email: "alice@gmail.com".into(),
+        email: "alice@acme.example".into(),
+        domain: "acme.example".into(),
+        hd: "acme.example".into(),
         token: "not-a-three-part-jwt".into(),
         modulus,
-        verified_at: 1_794_873_600,
+        verified_at: now,
     };
     assert!(
         inputs(
-            &issued.credential,
+            &issued,
             &bad_evidence,
             [7; 32],
+            &sample_subjects(),
             "client",
             "0x0000000000000000000000000000000000000000000000000000000000000001",
             "0x0000000000000000000000000000000000000000000000000000000000000002",
@@ -220,31 +559,39 @@ fn issuance_inputs_validate_modulus_and_token_format() {
 }
 
 #[test]
-fn google_email_policy_normalizes_domains_and_checks_workspace_authority() {
-    assert_eq!(
-        canonicalize_google_email("Owner+Tag@GMAIL.COM", None).unwrap(),
-        "Owner+Tag@gmail.com"
-    );
-    assert_eq!(
-        canonicalize_google_email("Alice@Sub.Workspace.Example", Some("workspace.example"))
-            .unwrap(),
-        "Alice@sub.workspace.example"
-    );
+fn google_email_policy_applies_policy_v1_and_rejects_consumer_gmail() {
+    let (email, domain, hd) = canonicalize_google_email(
+        "Alice.Smith+Work@Sub.Workspace.Example",
+        Some("Workspace.Example"),
+    )
+    .unwrap();
+    assert_eq!(email, "alice.smith@sub.workspace.example");
+    assert_eq!(domain, "sub.workspace.example");
+    assert_eq!(hd, "workspace.example");
 
+    // Consumer Gmail is rejected even if `hd` were somehow passed.
     assert_eq!(
-        canonicalize_google_email("alice@external.example", None),
+        canonicalize_google_email("owner@gmail.com", None),
         Err(GoogleError::Email)
     );
     assert_eq!(
-        canonicalize_google_email("alice@external.example", Some("")),
+        canonicalize_google_email("owner@gmail.com", Some("gmail.com")),
         Err(GoogleError::Email)
     );
     assert_eq!(
-        canonicalize_google_email("two@@gmail.com", None),
+        canonicalize_google_email("owner@googlemail.com", Some("googlemail.com")),
         Err(GoogleError::Email)
     );
     assert_eq!(
-        canonicalize_google_email(&format!("{}@gmail.com", "a".repeat(87)), None),
+        canonicalize_google_email("+tag@acme.example", Some("acme.example")),
+        Err(GoogleError::Email)
+    );
+    assert_eq!(
+        canonicalize_google_email("alice@acme.example", None),
+        Err(GoogleError::Email)
+    );
+    assert_eq!(
+        canonicalize_google_email("alice@acme.example", Some("")),
         Err(GoogleError::Email)
     );
 
@@ -267,33 +614,55 @@ fn google_email_policy_normalizes_domains_and_checks_workspace_authority() {
 }
 
 #[test]
-fn issuer_keeps_its_key_and_preserves_the_signed_credential() {
+fn issuer_keeps_its_key_and_emits_base64_json_credential_with_packed_claims() {
     let directory = tempfile::tempdir().unwrap();
-    let issuer = Issuer::load(directory.path()).unwrap();
+    let issuer = Issuer::load_or_create(None, directory.path(), false).unwrap();
     let key = issuer.public_key().clone();
-    let reopened = Issuer::load(directory.path()).unwrap();
+    let reopened = Issuer::load_or_create(None, directory.path(), false).unwrap();
     assert_eq!(&key, reopened.public_key());
 
     let subject_hex = format!("0x{:064x}", 123);
     let subject = Subject::parse(&subject_hex).unwrap();
+    let now = 1_794_873_600;
     let issued = reopened
-        .issue("Owner+demo@gmail.com", &subject, 1_794_873_600)
+        .issue(
+            "owner.demo@acme.example",
+            CredentialParams {
+                issuer_schema_id: DEFAULT_WORK_SCHEMA,
+                subject: subject.as_field(),
+                genesis_issued_at: now,
+                expires_at: now + CREDENTIAL_TTL_SECS,
+                verified_at: now,
+                category_mask: CATEGORY_WORK,
+            },
+        )
         .unwrap();
-    let issued_json = serde_json::to_value(&issued).unwrap();
 
-    assert_eq!(issued_json["email"], "Owner+demo@gmail.com");
-    assert_eq!(issued_json["domain"], "gmail.com");
-    assert_eq!(issued_json["environment"], "staging");
+    assert_eq!(issued.email, "owner.demo@acme.example");
+    assert_eq!(issued.domain, "acme.example");
+    assert_eq!(issued.issuer_schema_id, DEFAULT_WORK_SCHEMA);
 
-    let signed: serde_json::Value =
-        serde_json::from_str(issued_json["credential"].as_str().unwrap()).unwrap();
-    assert_eq!(signed["sub"], subject_hex);
+    let decoded = decode_credential_base64(&issued.credential).unwrap();
+    assert_eq!(decoded.sub.to_string(), subject_hex);
+    assert_eq!(decoded.issuer_schema_id, DEFAULT_WORK_SCHEMA);
+    assert_eq!(decoded.expires_at - decoded.genesis_issued_at, 31_536_000);
     assert_eq!(
-        signed["expires_at"].as_u64().unwrap() - signed["genesis_issued_at"].as_u64().unwrap(),
-        86_400
+        unpack_email_claims(&decoded.claims).unwrap(),
+        "owner.demo@acme.example"
     );
-    assert!(signed["id"].as_u64().is_some());
-    assert_eq!(&issued.credential.issuer, &key);
+    assert_eq!(
+        decoded.claims[4],
+        email_poc_runtime::FieldElement::from(now)
+    );
+    assert_eq!(
+        decoded.claims[5],
+        email_poc_runtime::FieldElement::from(u64::from(CATEGORY_WORK))
+    );
+    assert_eq!(
+        decoded.claims[6],
+        email_poc_runtime::FieldElement::from(POLICY_ID)
+    );
+    assert_eq!(&issued.issuer, &key);
 
     #[cfg(unix)]
     {

@@ -1,21 +1,18 @@
 use super::sessions::{Attempt, digest, now};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use email_poc_runtime::canonicalize_email;
+use email_poc_runtime::{canonicalize_email, is_consumer_gmail_domain, is_valid_domain};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
     jwk::{AlgorithmParameters, Jwk, JwkSet, KeyAlgorithm},
 };
-use reqwest::Client;
-use serde::Deserialize;
+use reqwest::{Client, RequestBuilder};
+use serde::{Deserialize, de::DeserializeOwned};
 use std::{
-    path::Path,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
-
-pub use email_poc_runtime::is_valid_domain;
 
 const KEY_CACHE_TTL: Duration = Duration::from_secs(3600);
 const MAX_TOKEN_AGE_SECS: u64 = 300;
@@ -23,6 +20,8 @@ const RSA_MODULUS_BYTES: usize = 256;
 
 pub struct GoogleEvidence {
     pub email: String,
+    pub domain: String,
+    pub hd: String,
     pub token: String,
     pub modulus: Vec<u8>,
     pub verified_at: u64,
@@ -32,10 +31,12 @@ impl Drop for GoogleEvidence {
     fn drop(&mut self) {
         self.token.zeroize();
         self.email.zeroize();
+        self.domain.zeroize();
+        self.hd.zeroize();
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone)]
 pub struct GoogleClient {
     pub client_id: String,
     pub client_secret: String,
@@ -62,27 +63,6 @@ pub enum GoogleError {
 }
 
 impl Google {
-    pub fn load(path: &Path, http: Client) -> anyhow::Result<Option<Self>> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        #[derive(Deserialize)]
-        struct ClientFile {
-            installed: Option<GoogleClient>,
-            web: Option<GoogleClient>,
-        }
-        let mut raw = std::fs::read(path)?;
-        let parsed: anyhow::Result<ClientFile> =
-            serde_json::from_slice(&raw).map_err(anyhow::Error::from);
-        raw.zeroize();
-        let data = parsed?;
-        let client = data
-            .installed
-            .or(data.web)
-            .ok_or_else(|| anyhow::anyhow!("Use a Google OAuth client file"))?;
-        Ok(Some(Self::new(client, http)))
-    }
-
     pub fn new(client: GoogleClient, http: Client) -> Self {
         Self {
             client,
@@ -126,37 +106,19 @@ impl Google {
         struct TokenResponse {
             id_token: String,
         }
-        let response = self
-            .http
-            .post(self.token_url.clone())
-            .form(&[
+        let body: TokenResponse = send_json(
+            self.http.post(self.token_url.clone()).form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code),
                 ("client_id", &self.client.client_id),
                 ("client_secret", &self.client.client_secret),
                 ("redirect_uri", callback.as_str()),
                 ("code_verifier", &attempt.verifier),
-            ])
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(reason = %err.without_url(), "Google token exchange request failed");
-                GoogleError::Token
-            })?;
-        if !response.status().is_success() {
-            tracing::warn!(status = %response.status(), "Google token endpoint rejected code exchange");
-            return Err(GoogleError::Token);
-        }
-        let mut token = Zeroizing::new(
-            response
-                .json::<TokenResponse>()
-                .await
-                .map_err(|_| {
-                    tracing::warn!("Google token response body was invalid");
-                    GoogleError::Token
-                })?
-                .id_token,
-        );
+            ]),
+            "token exchange",
+        )
+        .await?;
+        let mut token = Zeroizing::new(body.id_token);
 
         let header = decode_header(&token).map_err(|_| {
             tracing::warn!("Google ID token header was malformed");
@@ -174,7 +136,7 @@ impl Google {
         let modulus = extract_rsa2048_modulus(&jwk)?;
         let key = DecodingKey::from_jwk(&jwk).map_err(|_| GoogleError::Token)?;
         let verified_at = now();
-        let email = verify_email_at(
+        let (email, domain, hd) = verify_email_at(
             &token,
             &self.client.client_id,
             &attempt.nonce,
@@ -184,6 +146,8 @@ impl Google {
 
         Ok(GoogleEvidence {
             email,
+            domain,
+            hd,
             token: std::mem::take(&mut *token),
             modulus,
             verified_at,
@@ -192,9 +156,7 @@ impl Google {
 
     async fn resolve_key(&self, kid: &str) -> Result<Jwk, GoogleError> {
         let cached = self
-            .keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .lock_keys()
             .as_ref()
             .filter(|(fetched_at, _)| fetched_at.elapsed() < KEY_CACHE_TTL)
             .and_then(|(_, set)| set.find(kid).cloned());
@@ -202,30 +164,36 @@ impl Google {
             return Ok(key);
         }
 
-        let response = self
-            .http
-            .get(self.keys_url.clone())
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(reason = %err.without_url(), "Google JWKS fetch failed");
-                GoogleError::Token
-            })?;
-        if !response.status().is_success() {
-            tracing::warn!(status = %response.status(), "Google JWKS endpoint returned error status");
-            return Err(GoogleError::Token);
-        }
-        let keys = response.json::<JwkSet>().await.map_err(|_| {
-            tracing::warn!("Google JWKS response body was invalid");
-            GoogleError::Token
-        })?;
+        let keys: JwkSet = send_json(self.http.get(self.keys_url.clone()), "JWKS fetch").await?;
         let key = keys.find(kid).cloned().ok_or_else(|| {
             tracing::warn!("Google JWKS did not contain signing key for token");
             GoogleError::Token
         })?;
-        *self.keys.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), keys));
+        *self.lock_keys() = Some((Instant::now(), keys));
         Ok(key)
     }
+
+    fn lock_keys(&self) -> MutexGuard<'_, Option<(Instant, JwkSet)>> {
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+async fn send_json<T: DeserializeOwned>(
+    request: RequestBuilder,
+    label: &str,
+) -> Result<T, GoogleError> {
+    let response = request.send().await.map_err(|err| {
+        tracing::warn!(reason = %err.without_url(), "Google {label} request failed");
+        GoogleError::Token
+    })?;
+    if !response.status().is_success() {
+        tracing::warn!(status = %response.status(), "Google {label} returned error status");
+        return Err(GoogleError::Token);
+    }
+    response.json::<T>().await.map_err(|_| {
+        tracing::warn!("Google {label} response body was invalid");
+        GoogleError::Token
+    })
 }
 
 fn extract_rsa2048_modulus(jwk: &Jwk) -> Result<Vec<u8>, GoogleError> {
@@ -251,23 +219,16 @@ fn extract_rsa2048_modulus(jwk: &Jwk) -> Result<Vec<u8>, GoogleError> {
     Ok(modulus)
 }
 
-pub fn verify_email(
-    token: &str,
-    client_id: &str,
-    nonce: &str,
-    key: &DecodingKey,
-) -> Result<String, GoogleError> {
-    verify_email_at(token, client_id, nonce, key, now())
-}
-
 /// Verifies a Google RS256 ID token at `current_time`, enforcing exact parity with the issuance circuit.
+///
+/// Returns `(canonical_email, lowercase_domain, lowercase_hd)`.
 pub fn verify_email_at(
     token: &str,
     client_id: &str,
     nonce: &str,
     key: &DecodingKey,
     current_time: u64,
-) -> Result<String, GoogleError> {
+) -> Result<(String, String, String), GoogleError> {
     #[derive(Deserialize)]
     struct Claims {
         aud: String,
@@ -324,10 +285,23 @@ pub fn verify_email_at(
     canonicalize_google_email(&claims.email, claims.hd.as_deref())
 }
 
-pub fn canonicalize_google_email(email: &str, hd: Option<&str>) -> Result<String, GoogleError> {
+/// Applies Policy v1 email canonicalization and requires a non-consumer Google Workspace `hd` claim.
+///
+/// Returns `(canonical_email, lowercase_domain, lowercase_hd)`.
+pub fn canonicalize_google_email(
+    email: &str,
+    hd: Option<&str>,
+) -> Result<(String, String, String), GoogleError> {
     let (canonical, domain) = canonicalize_email(email).map_err(|_| GoogleError::Email)?;
-    if domain != "gmail.com" && hd.is_none_or(str::is_empty) {
+    if is_consumer_gmail_domain(&domain) {
         return Err(GoogleError::Email);
     }
-    Ok(canonical)
+    let normalized_hd = hd
+        .filter(|value| !value.is_empty())
+        .ok_or(GoogleError::Email)?
+        .to_ascii_lowercase();
+    if !is_valid_domain(&normalized_hd) || is_consumer_gmail_domain(&normalized_hd) {
+        return Err(GoogleError::Email);
+    }
+    Ok((canonical, domain, normalized_hd))
 }

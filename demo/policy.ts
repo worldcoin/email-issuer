@@ -10,7 +10,7 @@ import {
 import { decodePublicInputs } from "./verification";
 
 // Public input layout emitted by `proof/circuit` and `proof/live-circuit`:
-// [nonce, audience, now, domain_len, domain[63], disclose_email, disclosed_email_len, disclosed_email[96], issuer.x, issuer.y, holder]
+// [nonce, audience, now, domain_len, domain[63], disclose_email, disclosed_email_len, disclosed_email[96], issuer.x, issuer.y, issuer_schema_id, holder]
 const DOMAIN_BYTES_START = 4;
 const DISCLOSE_FLAG_INDEX = DOMAIN_BYTES_START + DOMAIN_MAX;
 const EMAIL_LEN_INDEX = DISCLOSE_FLAG_INDEX + 1;
@@ -18,7 +18,8 @@ const EMAIL_BYTES_START = EMAIL_LEN_INDEX + 1;
 const EMAIL_BYTES_END = EMAIL_BYTES_START + EMAIL_MAX;
 const ISSUER_X_INDEX = EMAIL_BYTES_END;
 const ISSUER_Y_INDEX = ISSUER_X_INDEX + 1;
-const HOLDER_INDEX = ISSUER_Y_INDEX + 1;
+const SCHEMA_ID_INDEX = ISSUER_Y_INDEX + 1;
+const HOLDER_INDEX = SCHEMA_ID_INDEX + 1;
 const PUBLIC_INPUT_COUNT = HOLDER_INDEX + 1;
 
 const utf8Encoder = new TextEncoder();
@@ -27,7 +28,7 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 export function checkPublicInputs(
   proof: unknown,
   request: ProofRequest,
-  trusted: { issuer: Fixture["issuer"]; holder: string },
+  trusted: { issuer: Fixture["issuer"]; issuerSchemaId: number | bigint; holder: string },
 ): VerifiedResult {
   const values = decodePublicInputs(proof);
   if (values.length !== PUBLIC_INPUT_COUNT) {
@@ -69,13 +70,16 @@ export function checkPublicInputs(
 
   const expectedIssuerX = parseFieldElement(trusted.issuer.x, "issuer x");
   const expectedIssuerY = parseFieldElement(trusted.issuer.y, "issuer y");
+  const expectedSchemaId = parseFieldElement(trusted.issuerSchemaId, "issuer schema id");
   const expectedHolder = parseFieldElement(trusted.holder, "holder commitment");
   if (
+    expectedSchemaId === 0n ||
     values[ISSUER_X_INDEX] !== expectedIssuerX ||
     values[ISSUER_Y_INDEX] !== expectedIssuerY ||
+    values[SCHEMA_ID_INDEX] !== expectedSchemaId ||
     values[HOLDER_INDEX] !== expectedHolder
   ) {
-    throw new Error("The proof uses the wrong issuer or account commitment.");
+    throw new Error("The proof uses the wrong issuer, schema, or account commitment.");
   }
 
   if (!request.discloseEmail) {

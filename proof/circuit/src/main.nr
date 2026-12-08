@@ -11,18 +11,17 @@ global DS_CREDENTIAL_AUTH: Field = 1128354381;
 fn main(
     request: pub Request,
     issuer: pub PublicKey,
+    issuer_schema_id: pub Field,
     account_root: pub Field,
     account: AccountInputs,
     signed: CredentialInputs,
     email: [u8; EMAIL_MAX],
     email_len: u32,
-    email_salt: [u8; 32],
-    domain_salt: [u8; 32],
 ) {
     assert(request.nonce != 0, "nonce must not be zero");
     assert(request.audience != 0, "audience must not be zero");
     let message =
         permutation::t4([DS_CREDENTIAL_AUTH, request.nonce, request.audience, request.now])[1];
     let leaf = authentication::verify(account_root, message, account);
-    verify(request, issuer, leaf, signed, email, email_len, email_salt, domain_salt);
+    verify(request, issuer, issuer_schema_id, leaf, signed, email, email_len);
 }

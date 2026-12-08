@@ -11,6 +11,14 @@ use url::Url;
 
 const MAX_ENCODED_PROOF_LEN: usize = 1_500_000;
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+const INVALID_PROOF: Error = Error::bad_request(
+    "invalid_ownership_proof",
+    "Invalid account ownership proof.",
+);
+const INVALID_CHALLENGE: Error =
+    Error::unavailable("invalid_challenge", "The challenge field is invalid.");
+const VERIFIER_UNAVAILABLE: Error =
+    Error::unavailable("verifier_unavailable", "The verifier is not available.");
 
 pub struct Ownership {
     pub provekit: ProveKit,
@@ -23,26 +31,24 @@ impl Ownership {
     pub async fn verify(
         &self,
         submission: &OwnershipSubmission,
-        subject: &Subject,
+        subject: Subject,
         challenge: &BindingChallenge,
     ) -> Result<()> {
         if submission.proof.len() > MAX_ENCODED_PROOF_LEN {
-            return Err(Error::bad_request("Invalid account proof."));
+            return Err(INVALID_PROOF);
         }
-        let nonce = parse_field(&challenge.nonce)?;
-        let context = parse_field(&challenge.context)?;
+        let nonce: FieldElement = challenge.nonce.parse().map_err(|_| INVALID_CHALLENGE)?;
+        let context: FieldElement = challenge.context.parse().map_err(|_| INVALID_CHALLENGE)?;
         let converted =
             convert_ownership_proof(&submission.proof, subject.as_field(), nonce, context)
-                .map_err(|_| Error::bad_request("Invalid account proof."))?;
+                .map_err(|_| INVALID_PROOF)?;
 
-        let directory = tempfile::tempdir()
-            .map_err(|_| Error::unavailable("The verifier is not available."))?;
+        let directory = tempfile::tempdir().map_err(|_| VERIFIER_UNAVAILABLE)?;
         let proof_path = directory.path().join("proof.json");
-        let proof_bytes = serde_json::to_vec(&converted.proof)
-            .map_err(|_| Error::unavailable("The verifier is not available."))?;
+        let proof_bytes = serde_json::to_vec(&converted.proof).map_err(|_| VERIFIER_UNAVAILABLE)?;
         tokio::fs::write(&proof_path, proof_bytes)
             .await
-            .map_err(|_| Error::unavailable("The verifier is not available."))?;
+            .map_err(|_| VERIFIER_UNAVAILABLE)?;
 
         if let Err(err) = self
             .provekit
@@ -50,7 +56,10 @@ impl Ownership {
             .await
         {
             tracing::warn!(reason = %err, "Ownership proof verification failed");
-            return Err(Error::bad_request("The cryptographic proof is invalid."));
+            return Err(Error::bad_request(
+                "invalid_ownership_proof",
+                "The cryptographic ownership proof is invalid.",
+            ));
         }
 
         #[derive(Deserialize)]
@@ -67,27 +76,28 @@ impl Ownership {
             .and_then(reqwest::Response::error_for_status)
             .map_err(|err| {
                 tracing::warn!(reason = %err.without_url(), "World ID gateway root check failed");
-                Error::unavailable("The World ID registry is not available. Try again later.")
+                Error::unavailable(
+                    "registry_unavailable",
+                    "The World ID registry is not available. Try again later.",
+                )
             })?
             .json::<RootResult>()
             .await
             .map_err(|_| {
                 tracing::warn!("World ID gateway returned an invalid root-check body");
-                Error::unavailable("The World ID registry response is invalid.")
+                Error::unavailable(
+                    "registry_unavailable",
+                    "The World ID registry response is invalid.",
+                )
             })?;
 
         if !response.valid {
             tracing::warn!("Ownership proof referenced an invalid or expired World ID root");
             return Err(Error::bad_request(
-                "The account root is not valid on World ID staging. Open your wallet and try again.",
+                "invalid_merkle_root",
+                "The account root is invalid or expired. Refresh your World ID and try again.",
             ));
         }
         Ok(())
     }
-}
-
-fn parse_field(value: &str) -> Result<FieldElement> {
-    value
-        .parse()
-        .map_err(|_| Error::unavailable("The challenge field is invalid."))
 }
