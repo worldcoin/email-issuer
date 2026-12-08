@@ -278,7 +278,7 @@ function resolveBindgenTarget(): string {
 async function applyVerifiedPatches(filePath: string, patches: readonly [string, string][]) {
   let source = await readFile(filePath, "utf8");
   for (const [before, after] of patches) {
-    if (source.includes(after)) {
+    if (source.includes(after) && (!before.includes(after) || !source.includes(before))) {
       continue;
     }
     if (!source.includes(before)) {
