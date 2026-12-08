@@ -10,17 +10,13 @@ export async function testIssuer(
   port: number,
   walletUrl: string,
   gateway = "http://localhost:4188/is-valid-root",
+  options: {
+    returnUrls?: readonly string[];
+    allowlistWork?: string;
+    allowlistSchool?: string;
+  } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), "email-issuer-test-"));
-  await Bun.write(
-    join(directory, "google-client.json"),
-    JSON.stringify({
-      installed: {
-        client_id: "browser-test-client",
-        client_secret: "browser-test-secret",
-      },
-    }),
-  );
 
   const pair = await generateKeyPair("RS256");
   const wrong = await generateKeyPair("RS256");
@@ -59,17 +55,22 @@ export async function testIssuer(
       }
 
       const now = Math.floor(Date.now() / 1000);
-      const token = await new SignJWT({
+      const claims: JWTPayload = {
         iss: "https://accounts.google.com",
         aud: "browser-test-client",
         sub: "browser-test-user",
         iat: now,
         exp: now + 300,
         nonce: code.nonce,
-        email: "Owner+demo@gmail.com",
+        email: "Owner+demo@acme.example",
         email_verified: true,
+        hd: "acme.example",
         ...code.claims,
-      })
+      };
+      if (claims.hd === null) {
+        delete claims.hd;
+      }
+      const token = await new SignJWT(claims)
         .setProtectedHeader({ alg: "RS256", kid: "test" })
         .sign(code.forged ? wrong.privateKey : pair.privateKey);
 
@@ -81,19 +82,41 @@ export async function testIssuer(
     },
   });
 
-  const child = Bun.spawn(["cargo", "run", "--locked", "--example", "test-server"], {
+  const returnUrls = options.returnUrls ?? [walletUrl];
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    RUSTC_WRAPPER: "",
+    RUSTFLAGS: "",
+    ENVIRONMENT: "staging",
+    LISTEN_ADDR: `127.0.0.1:${port}`,
+    PUBLIC_URL: `http://localhost:${port}`,
+    RETURN_URLS: returnUrls.join(","),
+    CORS_ORIGINS: undefined,
+    WORLD_ID_GATEWAY_URL: undefined,
+    ISSUER_SCHEMA_ID_WORK: undefined,
+    ISSUER_SCHEMA_ID_SCHOOL: undefined,
+    GOOGLE_CLIENT_ID: "browser-test-client",
+    GOOGLE_CLIENT_SECRET: "browser-test-secret",
+    ISSUER_SECRET_SIGNING_KEY: undefined,
+    UNIQUENESS_KEY: undefined,
+    ISSUANCE_S3_BUCKET: undefined,
+    ISSUANCE_S3_PREFIX: undefined,
+    AWS_ENDPOINT_URL: undefined,
+    ALLOWLIST_PATH: undefined,
+    ALLOWLIST_JSON: undefined,
+    ALLOWLIST_WORK: options.allowlistWork ?? "acme.example,hospital.example",
+    ALLOWLIST_SCHOOL: options.allowlistSchool ?? "stanford.example,hospital.example",
+    PRIVATE_DIR: directory,
+    PROVEKIT_CLI: undefined,
+    OWNERSHIP_KEY: undefined,
+    ISSUANCE_PROVER: undefined,
+    ISSUANCE_VERIFIER: undefined,
+    TEST_PROVIDER_URL: `http://localhost:${provider.port}`,
+    TEST_GATEWAY_URL: gateway,
+  };
+  const child = Bun.spawn(["cargo", "run", "--offline", "--locked", "--example", "test-server"], {
     cwd: project,
-    env: {
-      ...process.env,
-      RUSTC_WRAPPER: "",
-      RUSTFLAGS: "",
-      LISTEN_ADDR: `127.0.0.1:${port}`,
-      PUBLIC_URL: `http://localhost:${port}`,
-      WALLET_URL: walletUrl,
-      PRIVATE_DIR: directory,
-      TEST_PROVIDER_URL: `http://localhost:${provider.port}`,
-      TEST_GATEWAY_URL: gateway,
-    },
+    env,
     stdout: "inherit",
     stderr: "inherit",
   });
@@ -110,7 +133,7 @@ export async function testIssuer(
       if (child.exitCode !== null) {
         throw new Error("The test issuer did not start.");
       }
-      const healthy = await fetch(`http://localhost:${port}/health`)
+      const healthy = await fetch(`http://localhost:${port}/alive`)
         .then((response) => response.ok)
         .catch(() => false);
       if (healthy) {

@@ -13,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_env()?;
     let address = config.listen;
-    let state = AppState::new(config)?;
+    let state = AppState::new(config).await?;
 
     server::run(address, state).await
 }

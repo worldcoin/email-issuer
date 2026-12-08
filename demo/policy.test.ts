@@ -9,7 +9,7 @@ const request: ProofRequest = {
   domain: "research.example",
   discloseEmail: false,
 };
-const trusted = { issuer: { x: "10", y: "20" }, holder: "30" };
+const trusted = { issuer: { x: "10", y: "20" }, issuerSchemaId: 65001, holder: "30" };
 
 const toLittleEndianHex = (value: bigint | number | string) =>
   BigInt(value).toString(16).padStart(64, "0").match(/../g)!.reverse().join("");
@@ -27,6 +27,7 @@ function sampleProof(discloseEmail = false) {
     ...inputs.disclosed_email,
     trusted.issuer.x,
     trusted.issuer.y,
+    trusted.issuerSchemaId,
     trusted.holder,
   ];
   return { public_inputs: publicValues.map(toLittleEndianHex) };
@@ -58,7 +59,8 @@ describe("public input policy", () => {
     ["domain", 4],
     ["disclosure", 67],
     ["issuer", 165],
-    ["root", 167],
+    ["schema", 167],
+    ["root", 168],
   ] as const;
 
   for (const [name, index] of tamperedIndices) {

@@ -43,6 +43,7 @@ if (args.has("--check")) {
 }
 
 const runtimeOnly = args.has("--runtime-only");
+const toolsOnly = args.has("--tools-only");
 
 if (!runtimeOnly) {
   await mkdir(join(tools, "bin"), { recursive: true });
@@ -101,17 +102,19 @@ if (!runtimeOnly) {
   }
 
   await run("rustup", ["toolchain", "install", versions.nativeToolchain, "--profile", "minimal"]);
-  await run("rustup", [
-    "toolchain",
-    "install",
-    versions.wasmToolchain,
-    "--profile",
-    "minimal",
-    "--component",
-    "rust-src",
-    "--target",
-    "wasm32-unknown-unknown",
-  ]);
+  if (!toolsOnly) {
+    await run("rustup", [
+      "toolchain",
+      "install",
+      versions.wasmToolchain,
+      "--profile",
+      "minimal",
+      "--component",
+      "rust-src",
+      "--target",
+      "wasm32-unknown-unknown",
+    ]);
+  }
 
   await run(
     "cargo",
@@ -127,6 +130,11 @@ if (!runtimeOnly) {
     join(tools, "provekit"),
   );
   await copyFile(join(tools, "provekit/target/release-fast/provekit-cli"), provekitCli);
+
+  if (toolsOnly) {
+    console.log("Pinned proof sources and provekit-cli are ready.");
+    process.exit(0);
+  }
 
   await run(provekitCli, [
     "prepare",

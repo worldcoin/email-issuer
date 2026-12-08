@@ -6,20 +6,20 @@
   "bindgen": "0.2.130",
   "jsonParser": "cd89cde31e373bde41bfc8a77ef61340ee337239",
   "hashes": {
-    "proof/circuit/src/main.nr": "ede7bbba01996a3ea35ab913088779143373e8dd4d9e316c7fd1c27d6c0734bf",
-    "proof/email-claims/src/lib.nr": "180352aba75669a77259b4c0f5f054eff2f564bab67d527f462268ff0afa1c40",
-    "proof/live-circuit/src/main.nr": "331fd1651fa1ec743c1af5ece006571700dde73da08b25281458cccdb1857072",
-    "proof/issuance/src/main.nr": "7524d8dab055d283ae21d53ae0b49c9664eaaeeb8d1bb2cf4ee72e836e0ca743",
+    "proof/circuit/src/main.nr": "c9af7662a28f00ba0b65680f03d2bc6cc45c6c00ece750acbf22ab7d34d47289",
+    "proof/email-claims/src/lib.nr": "4d8f51086999e9b0db83c3f0185380a57549afa91e36dda36816067514b717ee",
+    "proof/live-circuit/src/main.nr": "bd34af793f382d431ef3bd568541cfccd251c4180d1ec64cd936810ff9a55e75",
+    "proof/issuance/src/main.nr": "648772d401b056f6e4351d5229a58330fcff0183907eac032b59095da439ebe3",
     "proof/.tools/noir-json-parser/src/json.nr": "8ba04b46ccb5eb9e4f71a5cc0313554bff7a2039e0d4297a2615f07d887e638c",
     "proof/.tools/noir-json-parser/src/lib.nr": "b97a367b4c1f24ed4e46e2b2a4acc824351cac7d53b8944b23dfcf6f034d5547",
     "proof/.tools/noir-json-parser/src/get_string.nr": "1771bc56cdc1801d7abb049fd71b001a36f04dbaad58072af2bb0b549cc7c94a",
-    "artifacts/email.pkp": "6f655227216b31c7f24c69c76ab6620e45ff1320aa19ee0105974a9bdb3f38f8",
-    "artifacts/email.pkv": "cc78561d035bb0840a6f3203c87b67394163cc291f65bf00d56d47bd15b811c8",
-    "artifacts/live-email.pkp": "0c641f3cdb0338d71c190d46443d01e60cddf23200507421e4ee548ca8352a94",
-    "artifacts/live-email.pkv": "274d60642a84b2c93f24a7fc64bc044594487edf33e51c8b75d11133330f9ff6",
-    "artifacts/issuance.pkp": "2fe8e4877ead45e1ecfe718f60021b0044267eee66ede5979e809c15867507aa",
-    "artifacts/issuance.pkv": "8922bb5670017a3277357b216ac1a90bc36bb6daef66b4c063d5d36312f07161",
+    "artifacts/email.pkp": "92dd7028f1f7bf399215bbdd082b54c5406218d44f3b1ee1df0dbd0cc884fcac",
+    "artifacts/email.pkv": "f53ae2d3ff2235e90ad63e5b51d98a1d0f817a1f3c2981cd1ef00ab98a22e6fc",
+    "artifacts/live-email.pkp": "e44f862c1bc1806d72491eb594cba1da8ad0100c2a83679263c9a68faf076d50",
+    "artifacts/live-email.pkv": "37472621db9a8f7e7d9c3d9f99ef8ac38a62c081a8e3604d29b0538669e81a79",
+    "artifacts/issuance.pkp": "42dfbc6c4c644964ddf2caa6950e87e3f099b7716aad91f0933faad5f3ed9b9c",
+    "artifacts/issuance.pkv": "bff2380056224dd78287e60d7f1bc5438a08d86e9c5f326a353a55aeb7a44239",
     "artifacts/ownership.pkv": "bf51341940e0ea12a9919a4ad81477c78dabb8d19f5e72af4ffd75d32012b590",
-    "sdk/runtime/email_poc_runtime_bg.wasm": "d96e6c235b34843feb0ad3f2aa12d063e7dd8edae990915b3bfc2c3bab6d9747"
+    "sdk/runtime/email_poc_runtime_bg.wasm": "6e9882f3024badc9613e40fc9556e209edbc0b647ef03a70d9b54dbe8c25c964"
   }
 }

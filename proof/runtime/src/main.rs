@@ -5,9 +5,6 @@ use world_id_primitives::{decode_authenticator_pubkey, AuthenticatorPublicKeySet
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stdin = std::io::stdin();
     let value = match std::env::args().nth(1).as_deref() {
-        Some("issue") => email_poc_runtime::issue(serde_json::from_reader(stdin)?),
-        Some("issue-bound") => email_poc_runtime::issue_bound(serde_json::from_reader(stdin)?)?,
-        Some("issuer-public") => email_poc_runtime::issuer_public(serde_json::from_reader(stdin)?),
         Some("test-inclusion") => test_inclusion(serde_json::from_reader(stdin)?)?,
         Some("ownership") => email_poc_runtime::ownership_proof(serde_json::from_reader(stdin)?)?,
         _ => email_poc_runtime::fixture(),

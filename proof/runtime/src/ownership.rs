@@ -3,6 +3,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use world_id_primitives::FieldElement;
 
+pub const CONTEXT_ENROLL_LABEL: &[u8] = b"email-issuer:enroll:v1";
+pub const CONTEXT_RENEW_LABEL: &[u8] = b"email-issuer:renew:v1";
+pub const CONTEXT_REISSUE_LABEL: &[u8] = b"email-issuer:reissue:v1";
+
+/// Encodes a short WIP-103 §3.4 domain-separation label (1..=31 bytes) as a big-endian `FieldElement`.
+pub fn context_from_label(label: &[u8]) -> Result<FieldElement, String> {
+    if label.is_empty() || label.len() > 31 {
+        return Err("WIP-103 context label must be 1..=31 bytes".into());
+    }
+    let mut be = [0_u8; 32];
+    be[32 - label.len()..].copy_from_slice(label);
+    let value =
+        FieldElement::from_be_bytes(&be).expect("<=31-byte label fits in BN254 scalar field");
+    if value == FieldElement::ZERO {
+        return Err("WIP-103 context must not be zero".into());
+    }
+    Ok(value)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WhirR1csProofJson {
     pub narg_string: String,
@@ -30,14 +49,9 @@ pub fn convert_ownership_proof(
     nonce: FieldElement,
     context: FieldElement,
 ) -> Result<ConvertedOwnershipProof, String> {
-    if subject == FieldElement::ZERO {
-        return Err("Subject must not be zero".into());
-    }
-    if nonce == FieldElement::ZERO {
-        return Err("Nonce must not be zero".into());
-    }
-    if context == FieldElement::ZERO {
-        return Err("Context must not be zero".into());
+    if subject == FieldElement::ZERO || nonce == FieldElement::ZERO || context == FieldElement::ZERO
+    {
+        return Err("Subject, nonce, and context must not be zero".into());
     }
 
     #[derive(Deserialize)]
@@ -89,9 +103,9 @@ pub fn ownership_proof(data: Value) -> Result<Value, String> {
 }
 
 fn encode_little_endian_hex(element: &FieldElement) -> String {
+    use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
     for byte in element.to_u256().to_le_bytes::<32>() {
-        use std::fmt::Write as _;
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex

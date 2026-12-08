@@ -1,4 +1,7 @@
-use crate::{credential::SignatureCoords, email::EMAIL_MAX_LEN};
+use crate::{
+    credential::{decode_credential_base64, SignatureCoords},
+    email::EMAIL_MAX_LEN,
+};
 use ark_babyjubjub::Fq;
 use eddsa_babyjubjub::EdDSAPrivateKey;
 use serde::{Deserialize, Serialize};
@@ -15,8 +18,6 @@ struct WitnessData {
     factor: FieldElement,
     credential: Value,
     email: String,
-    email_salt: [u8; 32],
-    domain_salt: [u8; 32],
     holder_commitment: Option<Value>,
     holder_blinder: Option<Value>,
     leaf_index: Option<Value>,
@@ -43,17 +44,17 @@ pub fn inputs(request: Value, data: Value) -> Result<Value, String> {
     let is_live = data.binding.as_deref() == Some("world-id");
 
     let credential: Credential = if is_live {
-        serde_json::from_str(
+        decode_credential_base64(
             data.credential
                 .as_str()
                 .ok_or("Missing signed credential")?,
-        )
+        )?
     } else {
-        serde_json::from_value(data.credential)
-    }
-    .map_err(|e| e.to_string())?;
+        serde_json::from_value(data.credential).map_err(|e| e.to_string())?
+    };
 
     let sig = credential.signature.as_ref().ok_or("Missing signature")?;
+    let issuer_schema_id = credential.issuer_schema_id.to_string();
     let signed = SignedCredentialWitness {
         claims: credential
             .claims
@@ -81,14 +82,13 @@ pub fn inputs(request: Value, data: Value) -> Result<Value, String> {
         return Ok(json!({
             "request": request,
             "issuer": data.issuer,
+            "issuer_schema_id": issuer_schema_id,
             "holder_commitment": holder_commitment,
             "holder_blinder": holder_blinder,
             "leaf_index": leaf_index,
             "signed": signed,
             "email": email,
             "email_len": data.email.len(),
-            "email_salt": data.email_salt,
-            "domain_salt": data.domain_salt,
         }));
     }
 
@@ -112,13 +112,12 @@ pub fn inputs(request: Value, data: Value) -> Result<Value, String> {
     Ok(json!({
         "request": request,
         "issuer": data.issuer,
+        "issuer_schema_id": issuer_schema_id,
         "account_root": account_root,
         "account": account,
         "signed": signed,
         "email": email,
         "email_len": data.email.len(),
-        "email_salt": data.email_salt,
-        "domain_salt": data.domain_salt,
     }))
 }
 
@@ -134,7 +133,13 @@ fn parse_decimal_field(request: &Value, key: &str) -> Result<FieldElement, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{credential::issue_credential, fixture::fixture};
+    use crate::{
+        credential::{
+            issue_credential, CredentialParams, CATEGORY_WORK, CREDENTIAL_TTL_SECS,
+            DEFAULT_WORK_SCHEMA,
+        },
+        fixture::fixture,
+    };
 
     fn sample_request() -> Value {
         json!({
@@ -154,20 +159,27 @@ mod tests {
         let fixture_inputs = inputs(sample_request(), fixture()).unwrap();
         assert!(fixture_inputs["account"]["sig"]["s"].is_string());
         assert_eq!(fixture_inputs["email_len"], 22);
+        assert_eq!(fixture_inputs["issuer_schema_id"], "65001");
 
         let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
         let factor = FieldElement::from(99_u64);
         let subject = Credential::compute_sub(1, factor);
+        let now = 1_794_873_600;
         let issued = issue_credential(
             &issuer,
-            "alice@example.com",
-            subject,
-            1_794_873_600,
-            [1; 32],
-            [2; 32],
+            "alice@acme.example",
+            CredentialParams {
+                issuer_schema_id: DEFAULT_WORK_SCHEMA,
+                subject,
+                genesis_issued_at: now,
+                expires_at: now + CREDENTIAL_TTL_SECS,
+                verified_at: now,
+                category_mask: CATEGORY_WORK,
+            },
         )
         .unwrap();
         let mut live = serde_json::to_value(issued).unwrap();
+        live["binding"] = json!("world-id");
         live["factor"] = json!(factor.to_string());
         live["holder_commitment"] = json!(format!("0x{:064x}", 123));
         live["holder_blinder"] = json!("456");
@@ -175,7 +187,8 @@ mod tests {
 
         let live_inputs = inputs(sample_request(), live).unwrap();
         assert_eq!(live_inputs["leaf_index"], "1");
-        assert_eq!(live_inputs["email_len"], 17);
+        assert_eq!(live_inputs["email_len"], 18);
+        assert_eq!(live_inputs["issuer_schema_id"], "65001");
         assert!(live_inputs.get("account").is_none());
     }
 }

@@ -52,8 +52,7 @@ impl ProveKit {
     ) -> Result<(), ProveKitError> {
         let mut command = Command::new(&self.cli);
         command
-            .arg("prove")
-            .arg("--prover")
+            .args(["prove", "--prover"])
             .arg(prover)
             .arg("--input")
             .arg(witness)
@@ -70,8 +69,7 @@ impl ProveKit {
     ) -> Result<(), ProveKitError> {
         let mut command = Command::new(&self.cli);
         command
-            .arg("verify")
-            .arg("--verifier")
+            .args(["verify", "--verifier"])
             .arg(verifier)
             .arg("--proof")
             .arg(proof);
@@ -92,9 +90,8 @@ async fn run_quiet(command: &mut Command, limit: Duration) -> Result<(), ProveKi
     .map_err(|_| ProveKitError::Timeout)?
     .map_err(ProveKitError::Spawn)?;
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(ProveKitError::Failed(status.code()))
-    }
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| ProveKitError::Failed(status.code()))
 }

@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.private
+target
+**/target
+node_modules
+proof/.tools
+test-results
+demo
+examples
+sdk
+tests
+*.md

@@ -2,9 +2,12 @@ import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import {
   BN254_FIELD_MODULUS,
+  decodeCredentialBase64,
+  encodeCredentialBase64,
   hexField,
   isValidDomain,
   parseFieldElement,
+  unpackEmailClaims,
   type IssuanceRecord,
 } from "../sdk/types";
 import { createGoogleKeyFetcher, verifyIssuance } from "./issuance";
@@ -19,6 +22,7 @@ const modulusBase64Url = modulusBytes.toString("base64url");
 const clientId = "demo-google-client";
 const issuer = { x: "11", y: "22" };
 const verifiedAt = 1_794_873_600;
+const issuerSchemaId = 65_001;
 const commitment = "0x" + "05".repeat(32);
 
 function sampleRecord(): IssuanceRecord {
@@ -27,15 +31,17 @@ function sampleRecord(): IssuanceRecord {
     ...Array.from(modulusBytes, (b) => toLittleEndianHex(b)),
     ...Array.from(clientIdHash, (b) => toLittleEndianHex(b)),
     toLittleEndianHex(verifiedAt),
+    toLittleEndianHex(issuerSchemaId),
     toLittleEndianHex(BigInt(commitment)),
     toLittleEndianHex(11),
     toLittleEndianHex(22),
   ];
   return {
-    version: 1,
-    client_id: clientId,
+    version: 2,
+    clientId,
     modulus: modulusBase64Url,
-    verified_at: verifiedAt,
+    verifiedAt,
+    issuerSchemaId,
     commitment,
     issuer,
     proof: { public_inputs: publicInputs },
@@ -45,6 +51,7 @@ function sampleRecord(): IssuanceRecord {
 const baseTrusted = {
   clientId,
   issuer,
+  allowedSchemaIds: [65_001, 65_002],
   cli: "/nonexistent/provekit-cli",
   verifier: "/nonexistent/issuance.pkv",
   keys: async () => [{ kty: "RSA", e: "AQAB", n: modulusBase64Url, alg: "RS256" }],
@@ -76,6 +83,24 @@ describe("field, domain, and commitment validation", () => {
     expect(isValidDomain("foo.-bar.edu")).toBe(false);
   });
 
+  test("decodes base64 credentials and unpacks little-endian 31-byte email claims", () => {
+    const raw = new TextEncoder().encode('{"issuer_schema_id":65001}');
+    const encoded = encodeCredentialBase64(raw);
+    expect(Array.from(decodeCredentialBase64(encoded))).toEqual(Array.from(raw));
+    expect(() => decodeCredentialBase64("not!base64")).toThrow();
+
+    const sample = "a@b.c";
+    const chunk0 =
+      BigInt(sample.charCodeAt(0)) |
+      (BigInt(sample.charCodeAt(1)) << 8n) |
+      (BigInt(sample.charCodeAt(2)) << 16n) |
+      (BigInt(sample.charCodeAt(3)) << 24n) |
+      (BigInt(sample.charCodeAt(4)) << 32n);
+    expect(unpackEmailClaims([chunk0, 0n, 0n, 0n])).toBe("a@b.c");
+    expect(() => unpackEmailClaims([chunk0, 0n, 0n, 1n << 24n])).toThrow("padding");
+    expect(() => unpackEmailClaims([chunk0, 97n, 0n, 0n])).toThrow("null terminator");
+  });
+
   test("decodes ProveKit little-endian public inputs and rejects out-of-range values", () => {
     expect(decodePublicInputs({ public_inputs: [toLittleEndianHex(42)] })).toEqual([42n]);
     const modulusLe = BN254_FIELD_MODULUS.toString(16)
@@ -88,12 +113,15 @@ describe("field, domain, and commitment validation", () => {
 });
 
 describe("issuance statement checks before cryptographic verification", () => {
-  test("rejects future timestamps, wrong client IDs, and malformed commitments", async () => {
-    const future = { ...sampleRecord(), verified_at: Math.floor(Date.now() / 1000) + 3600 };
+  test("rejects future timestamps, wrong client IDs, wrong schema IDs, and malformed commitments", async () => {
+    const future = { ...sampleRecord(), verifiedAt: Math.floor(Date.now() / 1000) + 3600 };
     await expect(verifyIssuance(future, baseTrusted)).rejects.toThrow("Invalid issuance statement");
 
-    const wrongClient = { ...sampleRecord(), client_id: "other-client" };
+    const wrongClient = { ...sampleRecord(), clientId: "other-client" };
     await expect(verifyIssuance(wrongClient, baseTrusted)).rejects.toThrow("Invalid issuance statement");
+
+    const wrongSchema = { ...sampleRecord(), issuerSchemaId: 99_999 };
+    await expect(verifyIssuance(wrongSchema, baseTrusted)).rejects.toThrow("Invalid issuance statement");
 
     const badCommitment = { ...sampleRecord(), commitment: "not-a-field" };
     await expect(verifyIssuance(badCommitment, baseTrusted)).rejects.toThrow("Invalid issuance statement");

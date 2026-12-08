@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "deploy/**"
+      - "*.md"
+  pull_request:
+    paths-ignore:
+      - "deploy/**"
+      - "*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >
+    ${{ github.event_name == 'pull_request'
+        && format('ci-pr-{0}', github.event.pull_request.number)
+        || format('ci-{0}-{1}', github.ref_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Format, Clippy, Artifacts & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+
+      - name: Cache pinned proof tools
+        id: proof-tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: proof/.tools
+          key: proof-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('proof/setup.ts') }}
+
+      - name: Fetch pinned proof sources and build provekit-cli
+        if: steps.proof-tools.outputs.cache-hit != 'true'
+        run: |
+          bun proof/setup.ts --tools-only
+          rm -rf proof/.tools/provekit/target
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            proof/runtime -> proof/runtime/target
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Verify committed proof artifact digests
+        run: bun run check:artifacts
+
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --check
+          cargo fmt --check --manifest-path proof/runtime/Cargo.toml
+
+      - name: Run Clippy
+        run: |
+          cargo clippy --locked --manifest-path proof/runtime/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: |
+          cargo test --locked --manifest-path proof/runtime/Cargo.toml
+          cargo test --locked --all-targets
+
+      - name: Run TypeScript typecheck and tests
+        run: |
+          bun run typecheck
+          bun test

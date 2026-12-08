@@ -1,8 +1,7 @@
 use bignum::{params::BigNumParams, RuntimeBigNum};
 use email_claims::{
     CREDENTIAL_TTL_SECS, DOMAIN_MAX, DS_ISSUANCE_COMMITMENT, EMAIL_MAX, ISSUER_VERSION, POLICY_ID,
-    SCHEMA, domain_commitment_with_mask, email_commitment_with_mask, issuance_char_table,
-    prefix_mask,
+    email_char_class_table, issuance_lower_table, pack_email_claims, prefix_mask,
 };
 use json_parser::{JSON1kbJwt, JSON256b};
 use poseidon2::bn254::permutation;
@@ -40,6 +39,7 @@ fn main(
     modulus: pub [u8; 256],
     client_id_hash: pub [u8; 32],
     verified_at: pub u64,
+    issuer_schema_id: pub u64,
     commitment: pub Field,
     issuer: pub PublicKey,
     header: BoundedVec<u8, 256>,
@@ -47,10 +47,10 @@ fn main(
     rsa_signature: [u8; 256],
     redc: [u128; 18],
     enrollment: [u8; 32],
+    work_subject: Field,
+    school_subject: Field,
     opening: Field,
     signed: SignedFields,
-    email_salt: [u8; 32],
-    domain_salt: [u8; 32],
 ) {
     // 1. Validate JWT header and RS256 signature over `base64url(header) || "." || base64url(payload)`.
     let header_len = header.len();
@@ -140,54 +140,69 @@ fn main(
     assert(json.get_literal_unchecked("email_verified".as_bytes()).to_bool(), "unverified email");
 
     assert(signed.subject != 0, "subject must not be zero");
+    assert(
+        (signed.subject == work_subject) | (signed.subject == school_subject),
+        "subject not bound to enrollment",
+    );
     let nonce_val = json.get_value_unchecked::<43, _>("nonce".as_bytes());
     assert(nonce_val.is_string(), "JWT nonce must be a string");
     let nonce = nonce_val.value();
     assert(nonce.len() == 43, "wrong World ID subject");
-    let expected_nonce = compute_enrollment_nonce(enrollment, signed.subject);
+    let expected_nonce = compute_enrollment_nonce(enrollment, work_subject, school_subject);
     let nonce_bytes = nonce.storage();
     for i in 0..43 {
         assert(nonce_bytes[i] == expected_nonce[i], "wrong World ID subject");
     }
 
-    // 3. Canonicalize email and enforce Gmail or Workspace `hd` authority in a single static pass.
+    // 3. Canonicalize email (Policy v1) and require a non-consumer Google Workspace `hd` claim.
     let email_val = json.get_value_unchecked::<EMAIL_MAX, _>("email".as_bytes());
     assert(email_val.is_string(), "JWT email must be a string");
     let email_raw = email_val.value();
     let email_len = email_raw.len();
     let email_mask = prefix_mask::<EMAIL_MAX>(email_len);
 
-    // Safety: constrained by `(b == 64) == (i == separator)` across all active email bytes below.
-    let separator = unsafe { find_at_index(email_raw.storage(), email_len) };
+    // Safety: `separator` is constrained by `(b == 64) == (i == separator)`, and `plus_pos` is
+    // constrained to be either the first '+' before `separator` or `separator` itself.
+    let (separator, plus_pos) = unsafe { find_email_markers(email_raw.storage(), email_len) };
     assert((separator > 0) & (separator + 1 < email_len), "invalid email separator");
+    assert((plus_pos > 0) & (plus_pos <= separator), "invalid subaddress marker");
     let domain_len = email_len - separator - 1;
     assert((domain_len > 0) & (domain_len <= DOMAIN_MAX), "invalid email domain length");
 
-    let char_table = comptime { issuance_char_table() };
+    let lower_table = comptime { issuance_lower_table() };
+    let char_class = comptime { email_char_class_table() };
     let raw_bytes = email_raw.storage();
-    let mut email: [u8; EMAIL_MAX] = [0; EMAIL_MAX];
+    let mut lowered_raw: [u8; EMAIL_MAX] = [0; EMAIL_MAX];
+    let mut before_plus = true;
     let mut in_domain = false;
     let mut prev_dot = true;
     let mut prev_dash = false;
     for i in 0..EMAIL_MAX {
+        if i == plus_pos {
+            before_plus = false;
+        }
         if email_mask[i] {
             let b = raw_bytes[i];
-            let mapped = char_table[b as u32];
-            assert(mapped != 0, "email must use ASCII");
+            let lowered = lower_table[b as u32];
+            assert(lowered != 0, "email must use printable ASCII");
             let is_sep = i == separator;
             assert((b == 64) == is_sep, "invalid email separator");
+            if before_plus {
+                assert(b != 43, "plus_pos must be first subaddress marker");
+            }
+            if (i == plus_pos) & (plus_pos < separator) {
+                assert(b == 43, "missing subaddress marker");
+            }
             if in_domain {
-                assert(mapped != 1, "invalid domain");
-                let is_dot = mapped == 46;
-                let is_dash = mapped == 45;
+                assert(char_class[lowered as u32] == 2, "invalid domain");
+                let is_dot = lowered == 46;
+                let is_dash = lowered == 45;
                 assert(!(prev_dot & (is_dot | is_dash)), "invalid domain label start");
                 assert(!(prev_dash & is_dot), "invalid domain label end");
                 prev_dot = is_dot;
                 prev_dash = is_dash;
-                email[i] = mapped;
-            } else {
-                email[i] = b;
             }
+            lowered_raw[i] = lowered;
             if is_sep {
                 in_domain = true;
             }
@@ -195,45 +210,72 @@ fn main(
     }
     assert(!prev_dot & !prev_dash, "invalid domain end");
 
+    // Safety: every byte of `canon` in `0..EMAIL_MAX` is uniquely constrained below.
+    let canon = unsafe { build_canonical_email(lowered_raw, plus_pos, separator, domain_len) };
+    let local_mask = prefix_mask::<EMAIL_MAX>(plus_pos);
+    for i in 0..EMAIL_MAX {
+        if local_mask[i] {
+            assert(canon[i] == lowered_raw[i], "canonical local mismatch");
+        }
+    }
+    assert(canon[plus_pos] == 64, "canonical separator mismatch");
+
     let domain_mask = prefix_mask::<DOMAIN_MAX>(domain_len);
-    let domain_start = (separator + 1) as u8;
+    let raw_domain_start = (separator + 1) as u8;
+    let canon_domain_start = (plus_pos + 1) as u8;
     let mut domain: [u8; DOMAIN_MAX] = [0; DOMAIN_MAX];
     for i in 0..DOMAIN_MAX {
         if domain_mask[i] {
-            domain[i] = email[(domain_start + i as u8) as u32];
+            let d = lowered_raw[(raw_domain_start + i as u8) as u32];
+            assert(canon[(canon_domain_start + i as u8) as u32] == d, "canonical domain mismatch");
+            domain[i] = d;
         }
     }
 
+    let canon_len = plus_pos + 1 + domain_len;
+    let canon_mask = prefix_mask::<EMAIL_MAX>(canon_len);
+    for i in 0..EMAIL_MAX {
+        if !canon_mask[i] {
+            assert(canon[i] == 0, "canonical padding must be zero");
+        }
+    }
+
+    json.assert_nonempty_string("hd".as_bytes());
     let mut is_gmail = domain_len == 9;
     let gmail_bytes = "gmail.com".as_bytes();
     for i in 0..9 {
         is_gmail = is_gmail & (domain[i] == gmail_bytes[i]);
     }
-    if !is_gmail {
-        json.assert_nonempty_string("hd".as_bytes());
+    assert(!is_gmail, "consumer gmail domains are not supported");
+    let mut is_googlemail = domain_len == 14;
+    let googlemail_bytes = "googlemail.com".as_bytes();
+    for i in 0..14 {
+        is_googlemail = is_googlemail & (domain[i] == googlemail_bytes[i]);
     }
+    assert(!is_googlemail, "consumer gmail domains are not supported");
 
     // 4. Bind the signed World ID credential and its public Poseidon2 commitment.
-    assert(
-        signed.claims[0] == email_commitment_with_mask(email, email_len, email_mask, email_salt),
-        "wrong credential email",
-    );
-    assert(
-        signed.claims[1] == domain_commitment_with_mask(domain, domain_len, domain_mask, domain_salt),
-        "wrong credential domain",
-    );
-    assert(signed.claims[2] == verified_at as Field, "wrong verification time");
-    assert(signed.claims[3] == POLICY_ID, "wrong policy");
-    for i in 4..15 {
+    let packed = pack_email_claims(canon);
+    for i in 0..4 {
+        assert(signed.claims[i] == packed[i], "wrong credential email");
+    }
+    assert(signed.claims[4] == verified_at as Field, "wrong verification time");
+    signed.claims[5].assert_max_bit_size::<2>();
+    assert(signed.claims[5] != 0, "invalid category bitmask");
+    assert(signed.claims[6] == POLICY_ID, "wrong policy");
+    for i in 7..15 {
         assert(signed.claims[i] == 0, "unexpected claim");
     }
-    assert(signed.genesis == verified_at, "wrong issuance time");
-    assert(signed.expiry == verified_at + CREDENTIAL_TTL_SECS, "wrong credential expiry");
+    assert(issuer_schema_id != 0, "schema must not be zero");
+    assert(signed.genesis > 0, "wrong issuance time");
+    assert(signed.genesis <= verified_at, "issuance time is in the future");
+    assert(signed.expiry > verified_at, "credential is already expired");
+    assert(signed.expiry - verified_at <= CREDENTIAL_TTL_SECS, "wrong credential expiry");
 
     let id_packed = signed.id as Field + ISSUER_VERSION * 0x10000000000000000;
     let message_hash = permutation::t8([
         DS_CREDENTIAL_V1,
-        SCHEMA,
+        issuer_schema_id as Field,
         signed.subject,
         signed.genesis as Field,
         signed.expiry as Field,
@@ -258,20 +300,28 @@ fn compute_issuance_commitment(opening: Field, message_hash: Field, issuer: Publ
     permutation::t16(state)[1]
 }
 
-fn compute_enrollment_nonce(enrollment: [u8; 32], subject: Field) -> [u8; 43] {
-    let mut nonce_input: [u8; 90] = [0; 90];
-    let label = "world-id/email-issuance/v1".as_bytes();
-    for i in 0..26 {
+fn compute_enrollment_nonce(
+    enrollment: [u8; 32],
+    work_subject: Field,
+    school_subject: Field,
+) -> [u8; 43] {
+    let mut nonce_input: [u8; 119] = [0; 119];
+    let label = "world-id/email-issue/v2".as_bytes();
+    for i in 0..23 {
         nonce_input[i] = label[i];
     }
     for i in 0..32 {
-        nonce_input[26 + i] = enrollment[i];
+        nonce_input[23 + i] = enrollment[i];
     }
-    let subject_bytes: [u8; 32] = subject.to_be_bytes();
+    let work_bytes: [u8; 32] = work_subject.to_be_bytes();
     for i in 0..32 {
-        nonce_input[58 + i] = subject_bytes[i];
+        nonce_input[55 + i] = work_bytes[i];
     }
-    let digest = sha256_90(nonce_input);
+    let school_bytes: [u8; 32] = school_subject.to_be_bytes();
+    for i in 0..32 {
+        nonce_input[87 + i] = school_bytes[i];
+    }
+    let digest = sha256_119(nonce_input);
     let (encoded, _) = base64url_encode::<32, 43>(digest, 32);
     encoded
 }
@@ -415,17 +465,46 @@ unconstrained fn concat_jwt_message(
     msg
 }
 
-unconstrained fn find_at_index(bytes: [u8; EMAIL_MAX], len: u32) -> u32 {
-    let mut index = 0;
+unconstrained fn find_email_markers(bytes: [u8; EMAIL_MAX], len: u32) -> (u32, u32) {
+    let mut separator = 0;
     for i in 0..EMAIL_MAX {
         if (i < len) & (bytes[i] == 64) {
-            index = i;
+            separator = i;
         }
     }
-    index
+    let mut plus_pos = separator;
+    let mut found_plus = false;
+    for i in 0..EMAIL_MAX {
+        if !found_plus & (i < separator) & (bytes[i] == 43) {
+            plus_pos = i;
+            found_plus = true;
+        }
+    }
+    (separator, plus_pos)
 }
 
-fn sha256_90(message: [u8; 90]) -> [u8; 32] {
+unconstrained fn build_canonical_email(
+    lowered: [u8; EMAIL_MAX],
+    plus_pos: u32,
+    separator: u32,
+    domain_len: u32,
+) -> [u8; EMAIL_MAX] {
+    let mut out: [u8; EMAIL_MAX] = [0; EMAIL_MAX];
+    for i in 0..EMAIL_MAX {
+        if i < plus_pos {
+            out[i] = lowered[i];
+        }
+    }
+    out[plus_pos] = 64;
+    for i in 0..DOMAIN_MAX {
+        if i < domain_len {
+            out[plus_pos + 1 + i] = lowered[separator + 1 + i];
+        }
+    }
+    out
+}
+
+fn sha256_119(message: [u8; 119]) -> [u8; 32] {
     let mut w0: [u32; 16] = [0; 16];
     for w in 0..16 {
         let base = w * 4;
@@ -434,12 +513,12 @@ fn sha256_90(message: [u8; 90]) -> [u8; 32] {
     let state = std::hash::sha256_compression(w0, SHA256_IV);
 
     let mut w1: [u32; 16] = [0; 16];
-    for w in 0..6 {
+    for w in 0..13 {
         let base = 64 + w * 4;
         w1[w] = pack_u32(message[base], message[base + 1], message[base + 2], message[base + 3]);
     }
-    w1[6] = pack_u32(message[88], message[89], 128, 0);
-    w1[15] = 720; // 90 * 8 bits
+    w1[13] = pack_u32(message[116], message[117], message[118], 128);
+    w1[15] = 952; // 119 * 8 bits
     let state = std::hash::sha256_compression(w1, state);
     sha256_state_to_bytes(state)
 }
