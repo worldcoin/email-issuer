@@ -43,8 +43,15 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
-        let google = Google::load(&config.private_dir.join("google-client.json"), http.clone())?;
-        let issuer = Issuer::load(&config.private_dir)?;
+        let google = Google::load(&config.google_client, http.clone())?;
+        anyhow::ensure!(
+            google.is_some() || !config.is_https(),
+            "The Google client file {} is missing. Deployed issuers cannot issue without it; \
+             mount it from the secret store and set GOOGLE_CLIENT_FILE.",
+            config.google_client.display()
+        );
+        // Only loopback demos may create their own key; an HTTPS deployment must be provisioned.
+        let issuer = Issuer::load(&config.issuer_key, !config.is_https())?;
         let issuance = Issuance::new(&config)?;
         let ownership = Ownership {
             provekit: ProveKit::new(config.provekit_cli.clone()),

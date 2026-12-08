@@ -17,6 +17,22 @@ const WALLET_URL: &str = "http://localhost:4173/email-poc";
 const WALLET_ORIGIN: &str = "http://localhost:4173";
 const PUBLIC_URL: &str = "http://localhost:4180";
 
+fn test_config(private_dir: &std::path::Path) -> Config {
+    Config {
+        listen: "127.0.0.1:4180".parse().unwrap(),
+        public_url: PUBLIC_URL.parse().unwrap(),
+        wallet_url: WALLET_URL.parse().unwrap(),
+        gateway_url: "http://localhost:4188/is-valid-root".parse().unwrap(),
+        private_dir: private_dir.to_path_buf(),
+        issuer_key: private_dir.join("issuer-key.json"),
+        google_client: private_dir.join("google-client.json"),
+        provekit_cli: PathBuf::from("proof/.tools/bin/provekit-cli"),
+        ownership_key: PathBuf::from("artifacts/ownership.pkv"),
+        issuance_prover: PathBuf::from("artifacts/issuance.pkp"),
+        issuance_verifier: PathBuf::from("artifacts/issuance.pkv"),
+    }
+}
+
 fn test_app(with_google: bool) -> (tempfile::TempDir, axum::Router) {
     let private_dir = tempfile::tempdir().unwrap();
     if with_google {
@@ -33,17 +49,7 @@ fn test_app(with_google: bool) -> (tempfile::TempDir, axum::Router) {
         .unwrap();
     }
 
-    let config = Config {
-        listen: "127.0.0.1:4180".parse().unwrap(),
-        public_url: PUBLIC_URL.parse().unwrap(),
-        wallet_url: WALLET_URL.parse().unwrap(),
-        gateway_url: "http://localhost:4188/is-valid-root".parse().unwrap(),
-        private_dir: private_dir.path().to_path_buf(),
-        provekit_cli: PathBuf::from("proof/.tools/bin/provekit-cli"),
-        ownership_key: PathBuf::from("artifacts/ownership.pkv"),
-        issuance_prover: PathBuf::from("artifacts/issuance.pkp"),
-        issuance_verifier: PathBuf::from("artifacts/issuance.pkv"),
-    };
+    let config = test_config(private_dir.path());
     let state = Arc::new(AppState::new(config).unwrap());
     (private_dir, build_router(state))
 }
@@ -340,4 +346,25 @@ async fn issuance_record_endpoint_validates_id_and_serves_saved_records() {
         .unwrap();
     assert_eq!(found.status(), StatusCode::OK);
     assert_eq!(json_body(found).await, sample_record);
+}
+
+#[test]
+fn deployed_issuer_requires_provisioned_google_client_and_key() {
+    let private_dir = tempfile::tempdir().unwrap();
+    let deployed = || Config {
+        public_url: "https://issuer.example".parse().unwrap(),
+        wallet_url: "https://wallet.example/email-poc".parse().unwrap(),
+        ..test_config(private_dir.path())
+    };
+    let error = AppState::new(deployed()).err().unwrap().to_string();
+    assert!(error.contains("Google client"), "{error}");
+
+    std::fs::write(
+        private_dir.path().join("google-client.json"),
+        br#"{"web":{"client_id":"id","client_secret":"secret"}}"#,
+    )
+    .unwrap();
+    let error = AppState::new(deployed()).err().unwrap().to_string();
+    assert!(error.contains("issuer key"), "{error}");
+    assert!(!private_dir.path().join("issuer-key.json").exists());
 }

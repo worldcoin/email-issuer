@@ -17,7 +17,7 @@ struct FixtureRequest {
 fn main() -> anyhow::Result<()> {
     let request: FixtureRequest = serde_json::from_reader(std::io::stdin())?;
     let directory = tempfile::tempdir()?;
-    let issuer = Issuer::load(directory.path())?;
+    let issuer = Issuer::load(&directory.path().join("issuer-key.json"), true)?;
     let subject = Subject::parse(&request.subject)?;
     let issued = issuer.issue(&request.email, &subject, request.verified_at)?;
 

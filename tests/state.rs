@@ -24,6 +24,8 @@ fn valid_config() -> Config {
             .parse()
             .unwrap(),
         private_dir: PathBuf::from(".private"),
+        issuer_key: PathBuf::from(".private/issuer-key.json"),
+        google_client: PathBuf::from(".private/google-client.json"),
         provekit_cli: PathBuf::from("proof/.tools/bin/provekit-cli"),
         ownership_key: PathBuf::from("artifacts/ownership.pkv"),
         issuance_prover: PathBuf::from("artifacts/issuance.pkp"),
@@ -195,7 +197,7 @@ fn issuance_inputs_validate_modulus_and_token_format() {
     assert!(compute_barrett_redc(&leading_zero).is_err());
 
     let directory = tempfile::tempdir().unwrap();
-    let issuer = Issuer::load(directory.path()).unwrap();
+    let issuer = Issuer::load(&directory.path().join("issuer-key.json"), true).unwrap();
     let subject = sample_subject();
     let issued = issuer
         .issue("alice@gmail.com", &subject, 1_794_873_600)
@@ -269,9 +271,9 @@ fn google_email_policy_normalizes_domains_and_checks_workspace_authority() {
 #[test]
 fn issuer_keeps_its_key_and_preserves_the_signed_credential() {
     let directory = tempfile::tempdir().unwrap();
-    let issuer = Issuer::load(directory.path()).unwrap();
+    let issuer = Issuer::load(&directory.path().join("issuer-key.json"), true).unwrap();
     let key = issuer.public_key().clone();
-    let reopened = Issuer::load(directory.path()).unwrap();
+    let reopened = Issuer::load(&directory.path().join("issuer-key.json"), true).unwrap();
     assert_eq!(&key, reopened.public_key());
 
     let subject_hex = format!("0x{:064x}", 123);
@@ -304,4 +306,20 @@ fn issuer_keeps_its_key_and_preserves_the_signed_credential() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+}
+
+#[test]
+fn deployed_issuer_refuses_to_generate_a_missing_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("issuer-key.json");
+    assert!(Issuer::load(&path, false).is_err());
+    assert!(!path.exists());
+
+    let generated = Issuer::load(&path, true).unwrap();
+    let provisioned = Issuer::load(&path, false).unwrap();
+    assert_eq!(generated.public_key(), provisioned.public_key());
+
+    std::fs::write(&path, br#""0123456789abcdef""#).unwrap();
+    let error = Issuer::load(&path, false).err().unwrap().to_string();
+    assert!(!error.contains("0123456789abcdef"), "{error}");
 }

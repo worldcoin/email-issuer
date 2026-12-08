@@ -27,16 +27,30 @@ pub struct IssuedCredentialResponse {
 }
 
 impl Issuer {
-    pub fn load(directory: &Path) -> anyhow::Result<Self> {
-        fs::create_dir_all(directory)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-        }
-
-        let path = directory.join("issuer-key.json");
+    /// Loads the issuer signing seed from `path`. When the file is missing, `generate` decides
+    /// whether to create a new local key (loopback demos) or refuse to start (deployments).
+    pub fn load(path: &Path, generate: bool) -> anyhow::Result<Self> {
         if !path.exists() {
+            anyhow::ensure!(
+                generate,
+                "The issuer key {} is missing. Deployed issuers must load a provisioned key; \
+                 mount it from the secret store and set ISSUER_KEY_FILE.",
+                path.display()
+            );
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::create_dir_all(directory)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+            }
+            tracing::warn!(
+                path = %path.display(),
+                "Generating a local demo issuer key. Credentials it signs are only valid for this key."
+            );
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -46,11 +60,11 @@ impl Issuer {
             }
             let generated = Zeroizing::new(random_bytes());
             let mut encoded = serde_json::to_vec(&*generated)?;
-            let write_result = match options.open(&path) {
+            let write_result = match options.open(path) {
                 Ok(mut file) => {
                     let result = file.write_all(&encoded).and_then(|()| file.sync_all());
                     if result.is_err() {
-                        let _ = fs::remove_file(&path);
+                        let _ = fs::remove_file(path);
                     }
                     result
                 }
@@ -64,12 +78,20 @@ impl Issuer {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let mode = fs::metadata(path)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    path = %path.display(),
+                    mode = format!("{:o}", mode & 0o777),
+                    "The issuer key is readable by other users; restrict it to 0400 or 0600"
+                );
+            }
         }
 
-        let mut raw = fs::read(&path)?;
-        let parsed: anyhow::Result<[u8; 32]> =
-            serde_json::from_slice(&raw).map_err(anyhow::Error::from);
+        let mut raw = fs::read(path)?;
+        // The parse error can quote the file's contents, so it is replaced before it reaches a log.
+        let parsed: anyhow::Result<[u8; 32]> = serde_json::from_slice(&raw)
+            .map_err(|_| anyhow::anyhow!("The issuer key must be a JSON array of 32 bytes"));
         raw.zeroize();
         let seed = Zeroizing::new(parsed?);
         let public = PublicKeyCoords::from(&EdDSAPrivateKey::from_bytes(*seed).public());

@@ -8,6 +8,8 @@ pub struct Config {
     pub wallet_url: Url,
     pub gateway_url: Url,
     pub private_dir: PathBuf,
+    pub issuer_key: PathBuf,
+    pub google_client: PathBuf,
     pub provekit_cli: PathBuf,
     pub ownership_key: PathBuf,
     pub issuance_prover: PathBuf,
@@ -17,6 +19,7 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let env_or = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
+        let private_dir: PathBuf = env_or("PRIVATE_DIR", ".private").into();
         let config = Self {
             listen: env_or("LISTEN_ADDR", "127.0.0.1:4180")
                 .parse()
@@ -33,7 +36,13 @@ impl Config {
             )
             .parse()
             .context("Invalid WORLD_ID_GATEWAY_URL")?,
-            private_dir: env_or("PRIVATE_DIR", ".private").into(),
+            issuer_key: env::var_os("ISSUER_KEY_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| private_dir.join("issuer-key.json")),
+            google_client: env::var_os("GOOGLE_CLIENT_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| private_dir.join("google-client.json")),
+            private_dir,
             provekit_cli: env_or("PROVEKIT_CLI", "proof/.tools/bin/provekit-cli").into(),
             ownership_key: env_or("OWNERSHIP_KEY", "artifacts/ownership.pkv").into(),
             issuance_prover: env_or("ISSUANCE_PROVER", "artifacts/issuance.pkp").into(),
