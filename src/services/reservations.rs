@@ -44,14 +44,14 @@ impl KeyedHashUniqueness {
     pub fn load_or_create(
         configured: Option<Zeroizing<[u8; 32]>>,
         directory: &Path,
-        is_production: bool,
+        require_configured: bool,
     ) -> anyhow::Result<Self> {
         let key = load_or_create_key(
             configured,
             directory,
             "uniqueness-key.json",
             "UNIQUENESS_KEY",
-            is_production,
+            require_configured,
         )?;
         Ok(Self::from_key(key))
     }

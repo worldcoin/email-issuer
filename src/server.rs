@@ -50,7 +50,7 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
-        let is_production = config.environment.is_production();
+        let require_secrets = config.requires_provisioned_secrets();
         let google = config
             .google_client
             .clone()
@@ -58,12 +58,12 @@ impl AppState {
         let issuer = Issuer::load_or_create(
             config.issuer_secret_signing_key.clone(),
             &config.private_dir,
-            is_production,
+            require_secrets,
         )?;
         let uniqueness = Arc::new(KeyedHashUniqueness::load_or_create(
             config.uniqueness_key.clone(),
             &config.private_dir,
-            is_production,
+            require_secrets,
         )?);
         let issuance = Issuance::new(&config).await?;
         let ownership = Ownership {

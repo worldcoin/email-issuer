@@ -129,19 +129,25 @@ impl Config {
             self.work_schema_id != self.school_schema_id,
             "ISSUER_SCHEMA_ID_WORK and ISSUER_SCHEMA_ID_SCHOOL must be distinct"
         );
-        if self.environment.is_production() {
+        if self.requires_provisioned_secrets() {
             ensure!(
                 self.is_https(),
                 "PUBLIC_URL must use HTTPS when ENVIRONMENT=production"
             );
             ensure!(
+                self.google_client.is_some(),
+                "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are required when PUBLIC_URL uses HTTPS or ENVIRONMENT=production"
+            );
+            ensure!(
                 self.issuer_secret_signing_key.is_some(),
-                "ISSUER_SECRET_SIGNING_KEY is required when ENVIRONMENT=production"
+                "ISSUER_SECRET_SIGNING_KEY is required when PUBLIC_URL uses HTTPS or ENVIRONMENT=production"
             );
             ensure!(
                 self.uniqueness_key.is_some(),
-                "UNIQUENESS_KEY is required when ENVIRONMENT=production"
+                "UNIQUENESS_KEY is required when PUBLIC_URL uses HTTPS or ENVIRONMENT=production"
             );
+        }
+        if self.environment.is_production() {
             ensure!(
                 self.issuance_s3_bucket.is_some(),
                 "ISSUANCE_S3_BUCKET is required when ENVIRONMENT=production"
@@ -174,6 +180,10 @@ impl Config {
 
     pub fn is_https(&self) -> bool {
         self.public_url.scheme() == "https"
+    }
+
+    pub fn requires_provisioned_secrets(&self) -> bool {
+        self.is_https() || self.environment.is_production()
     }
 
     pub fn public_origin(&self) -> String {
@@ -241,7 +251,9 @@ pub fn parse_u64_dec_or_hex(raw: &str) -> anyhow::Result<u64> {
 pub fn parse_hex_key_32(raw: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let trimmed = raw.trim();
     let hex_part = strip_hex_prefix(trimmed).unwrap_or(trimmed);
-    let bytes = Zeroizing::new(hex::decode(hex_part).context("Expected 32-byte hex key")?);
+    let bytes = Zeroizing::new(
+        hex::decode(hex_part).map_err(|_| anyhow::anyhow!("Expected 32-byte (64 hex char) key"))?,
+    );
     let array: [u8; 32] = bytes
         .as_slice()
         .try_into()
@@ -257,27 +269,33 @@ pub(crate) fn non_empty_env(name: &str) -> Option<String> {
 }
 
 /// Returns `configured` if supplied via env, or loads/creates a persistent `0600` 32-byte key in
-/// `directory/filename` outside production.
+/// `directory/filename` for loopback staging demos.
 pub(crate) fn load_or_create_key(
     configured: Option<Zeroizing<[u8; 32]>>,
     directory: &Path,
     filename: &str,
     env_name: &str,
-    is_production: bool,
+    require_configured: bool,
 ) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     if let Some(key) = configured {
         return Ok(key);
     }
     ensure!(
-        !is_production,
-        "{env_name} is required when ENVIRONMENT=production"
+        !require_configured,
+        "{env_name} is required when PUBLIC_URL uses HTTPS or ENVIRONMENT=production"
     );
-
-    fs::create_dir_all(directory)?;
-    set_mode(directory, 0o700)?;
 
     let path = directory.join(filename);
     if !path.exists() {
+        fs::create_dir_all(directory)?;
+        if directory != Path::new(".") {
+            set_mode(directory, 0o700)?;
+        }
+        tracing::warn!(
+            path = %path.display(),
+            env = env_name,
+            "Generating a local demo key. Set the environment variable for persistent deployments."
+        );
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -299,9 +317,23 @@ pub(crate) fn load_or_create_key(
         }
     }
 
-    set_mode(&path, 0o600)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format!("{:o}", mode & 0o777),
+                "Key file is readable by other users; restrict it to 0400 or 0600"
+            );
+        }
+    }
+
     let raw = Zeroizing::new(fs::read(&path)?);
-    Ok(Zeroizing::new(serde_json::from_slice(&raw)?))
+    let parsed: [u8; 32] = serde_json::from_slice(&raw)
+        .map_err(|_| anyhow::anyhow!("{filename} must be a JSON array of 32 bytes"))?;
+    Ok(Zeroizing::new(parsed))
 }
 
 fn env_schema(name: &str, default: u64) -> anyhow::Result<u64> {

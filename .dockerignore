@@ -1,6 +1,8 @@
 .git
 .gitignore
+.amp
 .env
+.env.*
 .private
 target
 **/target
@@ -9,6 +11,9 @@ proof/.tools
 test-results
 demo
 examples
-sdk
+sdk/*
+!sdk/runtime
+sdk/runtime/*
+!sdk/runtime/email_poc_runtime_bg.wasm
 tests
 *.md

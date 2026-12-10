@@ -5,7 +5,7 @@ use email_issuer::{
     requests::{Category, Environment, Operation, Provider, Subject, Subjects},
     services::{
         allowlist::Allowlist,
-        google::{GoogleError, GoogleEvidence, canonicalize_google_email},
+        google::{GoogleClient, GoogleError, GoogleEvidence, canonicalize_google_email},
         issuance::{compute_barrett_redc, inputs},
         issuer::Issuer,
         reservations::{EmailUniqueness, KeyedHashUniqueness, Reservations},
@@ -446,6 +446,11 @@ fn config_validation_supports_mobile_schemes_hex_schemas_and_production_guards()
         *parse_hex_key_32(&format!("0x{}", "ab".repeat(32))).unwrap(),
         [0xab; 32]
     );
+    let hex_err = parse_hex_key_32("zzzz_secret_token")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(!hex_err.contains('z'), "{hex_err}");
     assert!(parse_hex_key_32("abcd").is_err());
 
     let base = valid_config();
@@ -492,7 +497,48 @@ fn config_validation_supports_mobile_schemes_hex_schemas_and_production_guards()
     };
     assert!(dup_schema.validate().is_err());
 
-    // Production refuses auto-generated keys, local storage, or HTTP public URL.
+    let google = Some(GoogleClient {
+        client_id: "client-id".into(),
+        client_secret: "client-secret".into(),
+    });
+
+    // Deployed HTTPS staging refuses missing Google OAuth or auto-generated keys.
+    let https_base = Config {
+        public_url: "https://staging.email-issuer.example".parse().unwrap(),
+        ..valid_config()
+    };
+    assert!(https_base.validate().is_err());
+    assert!(
+        Config {
+            google_client: google.clone(),
+            ..https_base
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Config {
+            public_url: "https://staging.email-issuer.example".parse().unwrap(),
+            google_client: google.clone(),
+            issuer_secret_signing_key: Some(Zeroizing::new([1; 32])),
+            ..valid_config()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Config {
+            public_url: "https://staging.email-issuer.example".parse().unwrap(),
+            google_client: google.clone(),
+            issuer_secret_signing_key: Some(Zeroizing::new([1; 32])),
+            uniqueness_key: Some(Zeroizing::new([2; 32])),
+            ..valid_config()
+        }
+        .validate()
+        .is_ok()
+    );
+
+    // Production additionally requires HTTPS, S3 storage, and a non-empty allowlist.
     let insecure_prod = Config {
         environment: Environment::Production,
         ..valid_config()
@@ -502,6 +548,7 @@ fn config_validation_supports_mobile_schemes_hex_schemas_and_production_guards()
     let valid_prod = Config {
         environment: Environment::Production,
         public_url: "https://email-issuer.world.org".parse().unwrap(),
+        google_client: google,
         issuer_secret_signing_key: Some(Zeroizing::new([1; 32])),
         uniqueness_key: Some(Zeroizing::new([2; 32])),
         issuance_s3_bucket: Some("world-email-issuances-prod".into()),
@@ -673,4 +720,33 @@ fn issuer_keeps_its_key_and_emits_base64_json_credential_with_packed_claims() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+}
+
+#[test]
+fn key_loader_requires_env_when_configured_and_redacts_parse_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("issuer-key.json");
+    assert!(Issuer::load_or_create(None, directory.path(), true).is_err());
+    assert!(!path.exists());
+
+    let generated = Issuer::load_or_create(None, directory.path(), false).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let reopened = Issuer::load_or_create(None, directory.path(), false).unwrap();
+    assert_eq!(generated.public_key(), reopened.public_key());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(&path, br#""0123456789abcdef""#).unwrap();
+    let error = Issuer::load_or_create(None, directory.path(), false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(!error.contains("0123456789abcdef"), "{error}");
 }

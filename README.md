@@ -11,7 +11,7 @@ For the authoritative architecture, claim layout, canonicalization policy, reser
 - `artifacts/` — Prepared ProveKit proving/verifying keys and deterministic test fixture
 - `sdk/` — TypeScript client, credential decoding/unpacking helpers, and browser prover worker
 - `demo/` — Local demo verifier service and policy tests
-- `Dockerfile` — Multi-stage container image (`cargo-chef` + `distroless/cc-debian12:nonroot`)
+- `Dockerfile` — Multi-stage container image (`distroless/cc-debian12:nonroot`, verifies `proof/artifacts.json` at build time)
 
 ## Local development
 
@@ -40,20 +40,21 @@ Copy `.env.example` to `.env` and fill in at least Google OAuth credentials (`GO
 
 | Variable | Description | Default |
 | --- | --- | --- |
-| `ENVIRONMENT` | `staging` or `production` (production requires HTTPS, explicit signing/uniqueness keys, S3 bucket, and non-empty allowlist) | `staging` |
+| `ENVIRONMENT` | `staging` or `production` (production also requires HTTPS, S3 bucket, and non-empty allowlist) | `staging` |
 | `LISTEN_ADDR` | Bind address | `127.0.0.1:4180` |
-| `PUBLIC_URL` | Public origin (`https://` in production) | `http://localhost:4180` |
+| `PUBLIC_URL` | Public origin (`https://` requires provisioned Google OAuth, signing, and uniqueness keys) | `http://localhost:4180` |
 | `RETURN_URLS` | Comma-separated exact return URLs allowed on `POST /v1/enrollments` (HTTPS, loopback HTTP, or native URI schemes such as `worldid://email-callback`) | `http://localhost:4173/email-poc` |
 | `CORS_ORIGINS` | Additional browser origins permitted for CORS | *(derived from HTTP/HTTPS `RETURN_URLS`)* |
 | `WORLD_ID_GATEWAY_URL` | World ID Registry root-freshness endpoint | `https://gateway.id-infra.worldcoin.dev/is-valid-root` |
 | `ISSUER_SCHEMA_ID_WORK` | Work ID `issuer_schema_id` (decimal or `0x` hex) | `65001` |
 | `ISSUER_SCHEMA_ID_SCHOOL` | School ID `issuer_schema_id` (decimal or `0x` hex) | `65002` |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth 2.0 Web client credentials (redirect URI: `${PUBLIC_URL}/v1/google/callback`) | *(unset; `/ready` returns 503)* |
-| `ISSUER_SECRET_SIGNING_KEY` | 32-byte hex EdDSA-BabyJubJub signing seed | `.private/issuer-key.json` (staging only) |
-| `UNIQUENESS_KEY` | 32-byte hex HMAC key for staging uniqueness (placeholder until threshold OPRF nodes are provisioned) | `.private/uniqueness-key.json` (staging only) |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth 2.0 Web client credentials (redirect URI: `${PUBLIC_URL}/v1/google/callback`; required for HTTPS/production) | *(unset on loopback; `/ready` returns 503)* |
+| `ISSUER_SECRET_SIGNING_KEY` | 32-byte hex EdDSA-BabyJubJub signing seed (required for HTTPS/production) | `.private/issuer-key.json` (loopback only) |
+| `UNIQUENESS_KEY` | 32-byte hex HMAC key for staging uniqueness (placeholder until threshold OPRF nodes are provisioned; required for HTTPS/production) | `.private/uniqueness-key.json` (loopback only) |
 | `ISSUANCE_S3_BUCKET` / `ISSUANCE_S3_PREFIX` | S3 bucket and optional key prefix for public issuance proofs (`AWS_ENDPOINT_URL` enables path-style overrides) | `.private/issuances` (staging only) |
 | `ALLOWLIST_PATH` / `ALLOWLIST_JSON` / `ALLOWLIST_WORK` / `ALLOWLIST_SCHOOL` | Mutually exclusive sources for separate `work` and `school` allowlists (consumer `gmail.com` / `googlemail.com` are rejected) | *(empty; `/ready` returns 503)* |
 | `PROVEKIT_CLI`, `OWNERSHIP_KEY`, `ISSUANCE_PROVER`, `ISSUANCE_VERIFIER` | Paths to `provekit-cli` and `.pkp`/`.pkv` artifacts | `proof/.tools/bin/provekit-cli`, `artifacts/*.pk{p,v}` |
+| `LOG_FORMAT` | Log output format (`plain` or `json`; ANSI stripped off-TTY) | `plain` (`json` in container) |
 
 ## Running
 
@@ -78,5 +79,5 @@ cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 bun run check:artifacts
 bun run typecheck
-bun test
+bun run test
 ```

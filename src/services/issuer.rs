@@ -45,14 +45,14 @@ impl Issuer {
     pub fn load_or_create(
         configured: Option<Zeroizing<[u8; 32]>>,
         directory: &Path,
-        is_production: bool,
+        require_configured: bool,
     ) -> anyhow::Result<Self> {
         let seed = load_or_create_key(
             configured,
             directory,
             "issuer-key.json",
             "ISSUER_SECRET_SIGNING_KEY",
-            is_production,
+            require_configured,
         )?;
         Ok(Self::from_seed(seed))
     }
