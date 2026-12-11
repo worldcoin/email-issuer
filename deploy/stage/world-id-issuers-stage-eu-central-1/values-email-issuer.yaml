@@ -1,0 +1,106 @@
+# email-issuer on world-id-issuers-stage-eu-central-1 (common-app chart, Argo CD via pop-apps).
+# The image comes from deploy/stage/.argocd-image-updater-email-issuer.yaml, which the
+# Argo CD image updater rewrites. Do not set `image` here: this file loads after it.
+
+environment: stage
+
+# Sign-ins in progress and email reservations are held in memory, so the service must
+# run as exactly one replica.
+replicaCount: 1
+terminationGracePeriodSeconds: 60
+
+datadog:
+  enabled: true
+
+ports:
+  - name: http
+    containerPort: 4180
+    protocol: TCP
+
+service:
+  port: 4180
+
+livenessProbe:
+  httpGet:
+    path: /alive
+    port: 4180
+
+# /ready fails until the Google client, allowlist, proof keys and S3 bucket are usable.
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: 4180
+
+# One issuance proof takes about 5 s and 640 MiB on 2 CPUs, plus about 2 s to verify.
+# The service proves one credential at a time.
+resources:
+  limits:
+    cpu: 2
+    memory: "2Gi"
+  requests:
+    cpu: 1
+    memory: "1536Mi"
+
+# The distroless image runs as nonroot (65532).
+podSecurityContext:
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+
+# Proof witnesses are written under /tmp.
+tmpDir:
+  enabled: true
+  mountPath: "/tmp"
+  size: 1Gi
+
+nodeSelector:
+  kubernetes.io/arch: amd64
+
+# kube-ops delivers stage/email-issuer/* from Secrets Manager as the `application` secret:
+# - google-oauth: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
+# - email-issuer-config: ISSUER_SECRET_SIGNING_KEY, UNIQUENESS_KEY (generated in Terraform)
+loadSecrets: false
+forceLoadSecrets: true
+
+ingress:
+  enabled: false
+
+httpRoute:
+  enabled: true
+  port: 4180
+  gatewayRef:
+    name: gw-ext-alb
+    namespace: kube-system
+    sectionName: https
+  hostnames:
+    - email-issuer.world-id-issuers-stage-eu-central-1.worldcoin.dev
+
+env:
+  - name: ENVIRONMENT
+    value: staging
+  - name: LISTEN_ADDR
+    value: "0.0.0.0:4180"
+  - name: PUBLIC_URL
+    value: https://email-issuer.world-id-issuers-stage-eu-central-1.worldcoin.dev
+  # Exact return URLs a wallet may send. Loopback lets a developer run a local client
+  # against this stage issuer.
+  - name: RETURN_URLS
+    value: https://authenticator.toolsforhumanity.dev/email-poc,worldid://email-callback,http://localhost:4173/email-poc
+  - name: WORLD_ID_GATEWAY_URL
+    value: https://gateway.id-infra.worldcoin.dev/is-valid-root
+  - name: ISSUER_SCHEMA_ID_WORK
+    value: "65001"
+  - name: ISSUER_SCHEMA_ID_SCHOOL
+    value: "65002"
+  # Google Workspace domains that may enroll. Consumer Gmail is always rejected.
+  - name: ALLOWLIST_WORK
+    value: toolsforhumanity.com
+  # Public issuance proof records; the pod role comes from EKS Pod Identity.
+  - name: ISSUANCE_S3_BUCKET
+    value: email-issuer-issuances-stage-eu-central-1
+  - name: ISSUANCE_S3_PREFIX
+    value: issuances
+  - name: AWS_REGION
+    value: eu-central-1
+  - name: RUST_LOG
+    value: email_issuer=info
