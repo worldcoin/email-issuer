@@ -41,6 +41,8 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=sha,prefix=,format=long
+            # The pop-apps Argo CD image updater deploys the newest main-<sha> tag to stage.
+            type=sha,prefix=main-,format=long,enable=${{ github.ref == 'refs/heads/main' }}
             type=ref,event=tag
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
