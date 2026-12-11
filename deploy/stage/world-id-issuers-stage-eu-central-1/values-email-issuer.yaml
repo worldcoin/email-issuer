@@ -58,7 +58,7 @@ nodeSelector:
 
 # kube-ops delivers stage/email-issuer/* from Secrets Manager as the `application` secret:
 # - google-oauth: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
-# - keys: ISSUER_SECRET_SIGNING_KEY, UNIQUENESS_KEY
+# - email-issuer-config: ISSUER_SECRET_SIGNING_KEY, UNIQUENESS_KEY (generated in Terraform)
 loadSecrets: false
 forceLoadSecrets: true
 
