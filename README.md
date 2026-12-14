@@ -38,6 +38,8 @@ bun run check:artifacts
 
 Copy `.env.example` to `.env` and fill in at least Google OAuth credentials (`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`) and one domain allowlist source (`ALLOWLIST_PATH`, `ALLOWLIST_JSON`, or `ALLOWLIST_WORK` / `ALLOWLIST_SCHOOL` — mutually exclusive).
 
+For staging, list each approved email domain explicitly in the private infrastructure repository’s `work.json` (Work ID) or `school.json` (School ID). Terraform combines both lists in the `application-config` ConfigMap, and the issuer reads `ALLOWLIST_JSON` at startup.
+
 | Variable | Description | Default |
 | --- | --- | --- |
 | `ENVIRONMENT` | `staging` or `production` (production also requires HTTPS, S3 bucket, and non-empty allowlist) | `staging` |
