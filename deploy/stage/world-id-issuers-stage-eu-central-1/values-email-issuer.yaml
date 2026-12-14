@@ -96,9 +96,13 @@ env:
   # Google Workspace domains that may enroll. Consumer Gmail is always rejected.
   - name: ALLOWLIST_WORK
     value: toolsforhumanity.com
-  # Public issuance proof records; the pod role comes from EKS Pod Identity.
+  # Public issuance proof records. The bucket name comes from Terraform through the
+  # `application-config` ConfigMap; the pod role comes from EKS Pod Identity.
   - name: ISSUANCE_S3_BUCKET
-    value: email-issuer-issuances-stage-eu-central-1
+    valueFrom:
+      configMapKeyRef:
+        name: application-config
+        key: ISSUANCE_S3_BUCKET
   - name: ISSUANCE_S3_PREFIX
     value: issuances
   - name: AWS_REGION
