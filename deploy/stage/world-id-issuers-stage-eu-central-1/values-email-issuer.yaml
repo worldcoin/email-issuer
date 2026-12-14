@@ -1,6 +1,7 @@
 # email-issuer on world-id-issuers-stage-eu-central-1 (common-app chart, Argo CD via pop-apps).
-# The image comes from deploy/stage/.argocd-image-updater-email-issuer.yaml, which the
-# Argo CD image updater rewrites. Do not set `image` here: this file loads after it.
+# The image is pinned in deploy/stage/.argocd-image-updater-email-issuer.yaml; deploy a new
+# version by bumping it in a PR. Do not set `image` here: this file loads after it, and the
+# pop-apps image updater would write to that file if it is enabled later.
 
 environment: stage
 
