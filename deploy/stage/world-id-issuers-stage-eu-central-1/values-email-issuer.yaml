@@ -93,9 +93,13 @@ env:
     value: "65001"
   - name: ISSUER_SCHEMA_ID_SCHOOL
     value: "65002"
-  # Google Workspace domains that may enroll. Consumer Gmail is always rejected.
-  - name: ALLOWLIST_WORK
-    value: toolsforhumanity.com
+  # Work and school allowlists come from Terraform through the `application-config`
+  # ConfigMap, so supported organizations aren't published here.
+  - name: ALLOWLIST_JSON
+    valueFrom:
+      configMapKeyRef:
+        name: application-config
+        key: ALLOWLIST_JSON
   # Public issuance proof records. The bucket name comes from Terraform through the
   # `application-config` ConfigMap; the pod role comes from EKS Pod Identity.
   - name: ISSUANCE_S3_BUCKET
