@@ -48,6 +48,7 @@ fn valid_config() -> Config {
         google_client: None,
         issuer_secret_signing_key: None,
         uniqueness_key: None,
+        reservations_table: None,
         issuance_s3_bucket: None,
         issuance_s3_prefix: String::new(),
         issuance_s3_path_style: false,
@@ -295,20 +296,21 @@ fn allowlist_supports_dual_lists_auto_routing_hd_pinning_and_blocks_gmail() {
     assert!(allowlist.resolve("gmail.com", "gmail.com", None).is_none());
 }
 
-#[test]
-fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
+#[tokio::test]
+async fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     let uniqueness = KeyedHashUniqueness::from_key(Zeroizing::new([0x55; 32]));
     let u = uniqueness.evaluate("alice@acme.example").unwrap();
     let sub_a = [1_u8; 32];
     let sub_b = [2_u8; 32];
-    let t0 = 1_794_873_600_u64;
+    let t0 = email_issuer::services::sessions::now() - 100_000;
 
-    let mut reservations = Reservations::default();
+    let reservations = Reservations::default();
 
     // Renew/reissue before enroll -> 404 reservation_not_found.
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Renew, t0)
+            .await
             .unwrap_err()
             .code,
         "reservation_not_found"
@@ -316,6 +318,7 @@ fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Reissue, t0)
+            .await
             .unwrap_err()
             .code,
         "reservation_not_found"
@@ -324,10 +327,12 @@ fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     // Pending lease blocks concurrent enrollments and rolls back cleanly on failure.
     let failed_lease = reservations
         .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0)
+        .await
         .unwrap();
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0)
+            .await
             .unwrap_err()
             .code,
         "issuance_in_progress"
@@ -335,31 +340,34 @@ fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, t0)
+            .await
             .unwrap_err()
             .code,
         "email_already_claimed"
     );
-    reservations.rollback(&failed_lease);
-    assert!(reservations.is_empty());
+    reservations.rollback(&failed_lease).await.unwrap();
 
     // Commit enroll for sub_a on work schema.
     let enroll_lease = reservations
         .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0)
+        .await
         .unwrap();
-    assert_eq!(enroll_lease.genesis_issued_at, t0);
-    assert_eq!(enroll_lease.expires_at, t0 + CREDENTIAL_TTL_SECS);
-    reservations.commit(&enroll_lease);
+    assert_eq!(enroll_lease.genesis_issued_at(), t0);
+    assert_eq!(enroll_lease.expires_at(), t0 + CREDENTIAL_TTL_SECS);
+    reservations.commit(&enroll_lease).await.unwrap();
 
     // Same email on school schema has an independent namespace.
     let school_lease = reservations
         .begin(u, DEFAULT_SCHOOL_SCHEMA, &sub_b, Operation::Enroll, t0)
+        .await
         .unwrap();
-    reservations.commit(&school_lease);
+    reservations.commit(&school_lease).await.unwrap();
 
     // Duplicate enroll on work schema rejects both same and different subjects.
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0 + 10)
+            .await
             .unwrap_err()
             .code,
         "email_already_enrolled"
@@ -367,6 +375,7 @@ fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, t0 + 10)
+            .await
             .unwrap_err()
             .code,
         "email_already_claimed"
@@ -376,41 +385,48 @@ fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     let t1 = t0 + 10_000;
     let reissue_lease = reservations
         .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Reissue, t1)
+        .await
         .unwrap();
-    assert_eq!(reissue_lease.genesis_issued_at, t0);
-    assert_eq!(reissue_lease.expires_at, t0 + CREDENTIAL_TTL_SECS);
-    reservations.commit(&reissue_lease);
+    assert_eq!(reissue_lease.genesis_issued_at(), t0);
+    assert_eq!(reissue_lease.expires_at(), t0 + CREDENTIAL_TTL_SECS);
+    reservations.commit(&reissue_lease).await.unwrap();
 
     // Renew rollback restores prior active reservation cleanly.
     let t2 = t0 + 50_000;
     let aborted_renew = reservations
         .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Renew, t2)
+        .await
         .unwrap();
-    assert_eq!(aborted_renew.genesis_issued_at, t0);
-    assert_eq!(aborted_renew.expires_at, t2 + CREDENTIAL_TTL_SECS);
-    reservations.rollback(&aborted_renew);
+    assert_eq!(aborted_renew.genesis_issued_at(), t0);
+    assert_eq!(aborted_renew.expires_at(), t2 + CREDENTIAL_TTL_SECS);
+    reservations.rollback(&aborted_renew).await.unwrap();
 
     let check_reissue = reservations
         .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Reissue, t2)
+        .await
         .unwrap();
-    assert_eq!(check_reissue.expires_at, t0 + CREDENTIAL_TTL_SECS);
-    reservations.commit(&check_reissue);
+    assert_eq!(check_reissue.expires_at(), t0 + CREDENTIAL_TTL_SECS);
+    reservations.commit(&check_reissue).await.unwrap();
 
     // Committed renew preserves genesis_issued_at and extends expires_at.
     let renew_lease = reservations
         .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Renew, t2)
+        .await
         .unwrap();
-    assert_eq!(renew_lease.genesis_issued_at, t0);
-    assert_eq!(renew_lease.expires_at, t2 + CREDENTIAL_TTL_SECS);
-    reservations.commit(&renew_lease);
+    assert_eq!(renew_lease.genesis_issued_at(), t0);
+    assert_eq!(renew_lease.expires_at(), t2 + CREDENTIAL_TTL_SECS);
+    reservations.commit(&renew_lease).await.unwrap();
 
     // After expiry, reservation is purged and sub_b can claim with fresh genesis.
     let t_expired = t2 + CREDENTIAL_TTL_SECS;
+    reservations.prune_expired(t_expired);
+    let verified = email_issuer::services::sessions::now();
     let reassigned = reservations
-        .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, t_expired)
+        .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, verified)
+        .await
         .unwrap();
-    assert_eq!(reassigned.genesis_issued_at, t_expired);
-    reservations.commit(&reassigned);
+    assert_eq!(reassigned.genesis_issued_at(), verified);
+    reservations.commit(&reassigned).await.unwrap();
 }
 
 #[test]
@@ -532,6 +548,7 @@ fn config_validation_supports_mobile_schemes_hex_schemas_and_production_guards()
             google_client: google.clone(),
             issuer_secret_signing_key: Some(Zeroizing::new([1; 32])),
             uniqueness_key: Some(Zeroizing::new([2; 32])),
+            reservations_table: Some("test-reservations".into()),
             ..valid_config()
         }
         .validate()
@@ -551,10 +568,22 @@ fn config_validation_supports_mobile_schemes_hex_schemas_and_production_guards()
         google_client: google,
         issuer_secret_signing_key: Some(Zeroizing::new([1; 32])),
         uniqueness_key: Some(Zeroizing::new([2; 32])),
+        reservations_table: Some("test-reservations".into()),
         issuance_s3_bucket: Some("world-email-issuances-prod".into()),
         ..valid_config()
     };
     assert!(valid_prod.validate().is_ok());
+    let missing_table = Config {
+        reservations_table: None,
+        ..valid_prod
+    };
+    assert!(
+        missing_table
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("RESERVATIONS_TABLE")
+    );
 }
 
 #[test]

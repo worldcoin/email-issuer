@@ -37,7 +37,7 @@ pub struct AppState {
     pub issuance: Issuance,
     pub ownership: Ownership,
     pub uniqueness: Arc<dyn EmailUniqueness>,
-    pub reservations: Mutex<Reservations>,
+    pub reservations: Reservations,
     pub sessions: Mutex<Sessions>,
 }
 
@@ -65,6 +65,7 @@ impl AppState {
             &config.private_dir,
             require_secrets,
         )?);
+        let reservations = Reservations::from_config(&config).await?;
         let issuance = Issuance::new(&config).await?;
         let ownership = Ownership {
             provekit: ProveKit::new(config.provekit_cli.clone()),
@@ -80,19 +81,13 @@ impl AppState {
             issuance,
             ownership,
             uniqueness,
-            reservations: Mutex::new(Reservations::default()),
+            reservations,
             sessions: Mutex::new(Sessions::default()),
         })
     }
 
     pub fn lock_sessions(&self) -> MutexGuard<'_, Sessions> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn lock_reservations(&self) -> MutexGuard<'_, Reservations> {
-        self.reservations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -164,7 +159,7 @@ pub async fn run(address: SocketAddr, state: AppState) -> anyhow::Result<()> {
         loop {
             interval.tick().await;
             cleaner_state.lock_sessions().prune();
-            cleaner_state.lock_reservations().prune_expired(now());
+            cleaner_state.reservations.prune_expired(now());
         }
     });
 

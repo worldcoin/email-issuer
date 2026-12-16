@@ -4,6 +4,8 @@ Issues signed World ID 4.0 **Work ID** and **School ID** credentials backed by G
 
 For the authoritative architecture, claim layout, canonicalization policy, reservation lifecycle, and API specification, see the **[Email Credential specification on Notion](https://app.notion.com/p/4168614bdf8c806db872d45f5ff1d261)**.
 
+HTTPS deployments store email reservations in DynamoDB. See [durable reservations](docs/persistent-reservations.md) for table setup, retention and cutover. Enrollment sessions still live in process memory.
+
 ## Repository layout
 
 - `src/` — Rust/Axum issuer service (`email-issuer`)
@@ -51,6 +53,7 @@ Copy `.env.example` to `.env` and fill in at least Google OAuth credentials (`GO
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth 2.0 Web client credentials (redirect URI: `${PUBLIC_URL}/v1/google/callback`; required for HTTPS/production) | *(unset on loopback; `/ready` returns 503)* |
 | `ISSUER_SECRET_SIGNING_KEY` | 32-byte hex EdDSA-BabyJubJub signing seed (required for HTTPS/production) | `.private/issuer-key.json` (loopback only) |
 | `UNIQUENESS_KEY` | 32-byte hex HMAC key for staging uniqueness (placeholder until threshold OPRF nodes are provisioned; required for HTTPS/production) | `.private/uniqueness-key.json` (loopback only) |
+| `RESERVATIONS_TABLE` | Private DynamoDB table with a provisioned control item. Required for HTTPS/production. Setting it also requires an explicit `UNIQUENESS_KEY`. | In memory on loopback |
 | `ISSUANCE_S3_BUCKET` / `ISSUANCE_S3_PREFIX` | S3 bucket and optional key prefix for public issuance proofs (`AWS_ENDPOINT_URL` enables path-style overrides) | `.private/issuances` (staging only) |
 | `ALLOWLIST_PATH` / `ALLOWLIST_JSON` / `ALLOWLIST_WORK` / `ALLOWLIST_SCHOOL` | Mutually exclusive sources for separate `work` and `school` allowlists (consumer `gmail.com` / `googlemail.com` are rejected) | *(empty; `/ready` returns 503)* |
 | `PROVEKIT_CLI`, `OWNERSHIP_KEY`, `ISSUANCE_PROVER`, `ISSUANCE_VERIFIER` | Paths to `provekit-cli` and `.pkp`/`.pkv` artifacts | `proof/.tools/bin/provekit-cli`, `artifacts/*.pk{p,v}` |
