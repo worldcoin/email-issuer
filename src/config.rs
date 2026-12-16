@@ -40,6 +40,7 @@ pub struct Config {
     pub google_client: Option<GoogleClient>,
     pub issuer_secret_signing_key: Option<Zeroizing<[u8; 32]>>,
     pub uniqueness_key: Option<Zeroizing<[u8; 32]>>,
+    pub reservations_table: Option<String>,
     pub issuance_s3_bucket: Option<String>,
     pub issuance_s3_prefix: String,
     pub issuance_s3_path_style: bool,
@@ -94,6 +95,7 @@ impl Config {
             google_client,
             issuer_secret_signing_key: env_key("ISSUER_SECRET_SIGNING_KEY")?,
             uniqueness_key: env_key("UNIQUENESS_KEY")?,
+            reservations_table: non_empty_env("RESERVATIONS_TABLE"),
             issuance_s3_bucket: non_empty_env("ISSUANCE_S3_BUCKET"),
             issuance_s3_prefix: normalize_s3_prefix(non_empty_env("ISSUANCE_S3_PREFIX")),
             issuance_s3_path_style: non_empty_env("AWS_ENDPOINT_URL").is_some(),
@@ -145,6 +147,24 @@ impl Config {
             ensure!(
                 self.uniqueness_key.is_some(),
                 "UNIQUENESS_KEY is required when PUBLIC_URL uses HTTPS or ENVIRONMENT=production"
+            );
+        }
+        if let Some(table) = &self.reservations_table {
+            ensure!(
+                (3..=255).contains(&table.len())
+                    && table
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
+                "Invalid RESERVATIONS_TABLE name"
+            );
+            ensure!(
+                self.uniqueness_key.is_some(),
+                "UNIQUENESS_KEY is required with RESERVATIONS_TABLE"
+            );
+        } else {
+            ensure!(
+                !self.requires_provisioned_secrets(),
+                "RESERVATIONS_TABLE is required for HTTPS and production"
             );
         }
         if self.environment.is_production() {

@@ -24,7 +24,8 @@ use axum::{
 };
 use email_poc_runtime::{CREDENTIAL_TTL_SECS, CredentialParams, POLICY_ID, PublicKeyCoords};
 use serde::Serialize;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::time::timeout;
 use url::Url;
 
 pub fn handler() -> Router<Arc<AppState>> {
@@ -169,10 +170,11 @@ async fn issue(
         }
     };
 
-    let payload = match state.lock_sessions().enter_processing(&id) {
+    let processing = state.lock_sessions().enter_processing(&id);
+    let payload = match processing {
         Ok(payload) => payload,
         Err(err) => {
-            state.lock_reservations().rollback(&lease);
+            rollback(&state, &lease).await;
             return Err(err);
         }
     };
@@ -207,13 +209,25 @@ async fn verify_and_reserve(
         .verify(input, subject, &snapshot.challenge)
         .await?;
     let uniqueness_id = state.uniqueness.evaluate(&snapshot.canonical_email)?;
-    state.lock_reservations().begin(
-        uniqueness_id,
-        snapshot.issuer_schema_id,
-        &subject.to_bytes(),
-        snapshot.operation,
-        snapshot.verified_at,
-    )
+    state
+        .reservations
+        .begin(
+            uniqueness_id,
+            snapshot.issuer_schema_id,
+            &subject.to_bytes(),
+            snapshot.operation,
+            snapshot.verified_at,
+        )
+        .await
+}
+
+async fn rollback(state: &AppState, lease: &ReservationLease) {
+    if let Err(err) = state.reservations.rollback(lease).await {
+        tracing::warn!(
+            code = err.code,
+            "Reservation rollback failed, leaving recovery to lease expiry"
+        );
+    }
 }
 
 async fn run_issuance_job(
@@ -224,14 +238,19 @@ async fn run_issuance_job(
     lease: ReservationLease,
     client_id: String,
 ) {
-    let outcome: Result<CompletedCredential> = async {
+    // Leave time for commit and polling before the SDK's 330-second deadline.
+    let remaining = lease
+        .lease_until()
+        .saturating_sub(crate::services::sessions::now());
+    let budget = Duration::from_secs(remaining.saturating_sub(2).min(310));
+    let outcome: Result<CompletedCredential> = timeout(budget, async {
         let issued = state.issuer.issue(
             &payload.evidence.email,
             CredentialParams {
                 issuer_schema_id: payload.issuer_schema_id,
                 subject: subject.as_field(),
-                genesis_issued_at: lease.genesis_issued_at,
-                expires_at: lease.expires_at,
+                genesis_issued_at: lease.genesis_issued_at(),
+                expires_at: lease.expires_at(),
                 verified_at: payload.evidence.verified_at,
                 category_mask: payload.resolved.category_mask,
             },
@@ -261,18 +280,33 @@ async fn run_issuance_job(
             issuer: issued.issuer,
             issuance: summary,
         })
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(Error::unavailable(
+            "issuance_timeout",
+            "Credential issuance timed out.",
+        ))
+    });
 
     match outcome {
         Ok(completed) => {
-            state.lock_reservations().commit(&lease);
+            // The proof may already be public. Never release the signed credential
+            // or compensate an uncertain commit unless we know the write outcome.
+            if let Err(err) = state.reservations.commit(&lease).await {
+                tracing::error!(
+                    code = err.code,
+                    "Published proof without confirmed reservation"
+                );
+                state.lock_sessions().fail(&enrollment_id, err.body());
+                return;
+            }
             state
                 .lock_sessions()
                 .complete_issuance(&enrollment_id, completed);
         }
         Err(err) => {
-            state.lock_reservations().rollback(&lease);
+            rollback(&state, &lease).await;
             state.lock_sessions().fail(&enrollment_id, err.body());
         }
     }

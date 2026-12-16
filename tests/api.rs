@@ -49,6 +49,7 @@ async fn test_app(with_google: bool, with_allowlist: bool) -> (tempfile::TempDir
         }),
         issuer_secret_signing_key: None,
         uniqueness_key: None,
+        reservations_table: None,
         issuance_s3_bucket: None,
         issuance_s3_prefix: String::new(),
         issuance_s3_path_style: false,
