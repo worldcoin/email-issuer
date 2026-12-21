@@ -235,7 +235,6 @@ async fn run_issuance_job(
                 genesis_issued_at: lease.genesis_issued_at,
                 expires_at: lease.expires_at,
                 verified_at: payload.evidence.verified_at,
-                category_mask: payload.resolved.category_mask,
             },
         )?;
         let summary = state
@@ -250,7 +249,6 @@ async fn run_issuance_job(
             .await?;
         Ok(CompletedCredential {
             category: payload.resolved.category,
-            category_mask: payload.resolved.category_mask,
             issuer_schema_id: payload.issuer_schema_id,
             environment: state.config.environment,
             provider: payload.provider,

@@ -8,9 +8,9 @@ mod wasm;
 
 pub use credential::{
     decode_credential_base64, issuance_commitment, issuance_fields, issue_credential,
-    CredentialParams, IssuanceWitnessFields, IssuedCredential, PublicKeyCoords, CATEGORY_BOTH,
-    CATEGORY_SCHOOL, CATEGORY_WORK, CREDENTIAL_TTL_SECS, DEFAULT_SCHOOL_SCHEMA,
-    DEFAULT_WORK_SCHEMA, ISSUANCE_NONCE_DOMAIN, POLICY_ID,
+    CredentialParams, IssuanceWitnessFields, IssuedCredential, PublicKeyCoords,
+    CREDENTIAL_TTL_SECS, DEFAULT_SCHOOL_SCHEMA, DEFAULT_WORK_SCHEMA, ISSUANCE_NONCE_DOMAIN,
+    POLICY_ID,
 };
 pub use eddsa_babyjubjub::EdDSAPrivateKey;
 pub use email::{

@@ -10,10 +10,6 @@ pub const ISSUER_VERSION: u8 = 1;
 pub const POLICY_ID: u64 = 1;
 pub const CREDENTIAL_TTL_SECS: u64 = 31_536_000;
 
-pub const CATEGORY_WORK: u8 = 1;
-pub const CATEGORY_SCHOOL: u8 = 2;
-pub const CATEGORY_BOTH: u8 = 3;
-
 pub const ISSUANCE_NONCE_DOMAIN: &[u8] = b"world-id/email-issue/v2";
 
 /// Domain separator for the Poseidon2 t=16 credential commitment (`b"EMAILISSUE1"`).
@@ -56,7 +52,6 @@ pub struct CredentialParams {
     pub genesis_issued_at: u64,
     pub expires_at: u64,
     pub verified_at: u64,
-    pub category_mask: u8,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -64,7 +59,6 @@ pub struct IssuedCredential {
     pub email: String,
     pub domain: String,
     pub issuer_schema_id: u64,
-    pub category_mask: u8,
     /// Standard Base64-encoded UTF-8 JSON bytes of `world_id_primitives::Credential`.
     pub credential: String,
     pub issuer: PublicKeyCoords,
@@ -148,8 +142,7 @@ pub(crate) fn build_signed_credential(
     }
     credential.claims[..4].copy_from_slice(&pack_canonical_email_bytes(canonical_email.as_bytes()));
     credential.claims[4] = FieldElement::from(params.verified_at);
-    credential.claims[5] = FieldElement::from(u64::from(params.category_mask));
-    credential.claims[6] = FieldElement::from(POLICY_ID);
+    credential.claims[5] = FieldElement::from(POLICY_ID);
     credential.sign(issuer).map_err(|e| e.to_string())
 }
 
@@ -164,9 +157,6 @@ pub fn issue_credential(
     }
     if params.subject == FieldElement::ZERO {
         return Err("Subject must not be zero".into());
-    }
-    if !(CATEGORY_WORK..=CATEGORY_BOTH).contains(&params.category_mask) {
-        return Err("Category bitmask must be 1, 2, or 3".into());
     }
     if params.genesis_issued_at == 0 || params.genesis_issued_at > params.verified_at {
         return Err("Invalid genesis issuance timestamp".into());
@@ -183,7 +173,6 @@ pub fn issue_credential(
         email: email.to_owned(),
         domain: domain.to_owned(),
         issuer_schema_id: params.issuer_schema_id,
-        category_mask: params.category_mask,
         credential: encode_credential_base64(&credential)?,
         issuer: PublicKeyCoords::from(&issuer.public()),
     })
@@ -201,7 +190,6 @@ mod tests {
             genesis_issued_at: now,
             expires_at: now + CREDENTIAL_TTL_SECS,
             verified_at: now,
-            category_mask: CATEGORY_WORK,
         }
     }
 
@@ -217,12 +205,8 @@ mod tests {
             "alice@acme.example"
         );
         assert_eq!(decoded.claims[4], FieldElement::from(now));
-        assert_eq!(
-            decoded.claims[5],
-            FieldElement::from(u64::from(CATEGORY_WORK))
-        );
-        assert_eq!(decoded.claims[6], FieldElement::from(POLICY_ID));
-        assert!(decoded.claims[7..].iter().all(|c| *c == FieldElement::ZERO));
+        assert_eq!(decoded.claims[5], FieldElement::from(POLICY_ID));
+        assert!(decoded.claims[6..].iter().all(|c| *c == FieldElement::ZERO));
 
         let opening = format!("0x{:064x}", 99);
         let first = issuance_commitment(&issued.credential, &opening).unwrap();
@@ -246,10 +230,6 @@ mod tests {
         let mut zero_schema = sample_params(now);
         zero_schema.issuer_schema_id = 0;
         assert!(issue_credential(&issuer, "alice@acme.example", zero_schema).is_err());
-
-        let mut bad_mask = sample_params(now);
-        bad_mask.category_mask = 4;
-        assert!(issue_credential(&issuer, "alice@acme.example", bad_mask).is_err());
 
         let mut bad_expiry = sample_params(now);
         bad_expiry.expires_at = now + CREDENTIAL_TTL_SECS + 1;

@@ -260,10 +260,8 @@ fn main(
         assert(signed.claims[i] == packed[i], "wrong credential email");
     }
     assert(signed.claims[4] == verified_at as Field, "wrong verification time");
-    signed.claims[5].assert_max_bit_size::<2>();
-    assert(signed.claims[5] != 0, "invalid category bitmask");
-    assert(signed.claims[6] == POLICY_ID, "wrong policy");
-    for i in 7..15 {
+    assert(signed.claims[5] == POLICY_ID, "wrong policy");
+    for i in 6..15 {
         assert(signed.claims[i] == 0, "unexpected claim");
     }
     assert(issuer_schema_id != 0, "schema must not be zero");

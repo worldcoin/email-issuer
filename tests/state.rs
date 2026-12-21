@@ -15,9 +15,8 @@ use email_issuer::{
     },
 };
 use email_poc_runtime::{
-    CATEGORY_BOTH, CATEGORY_SCHOOL, CATEGORY_WORK, CREDENTIAL_TTL_SECS, CredentialParams,
-    DEFAULT_SCHOOL_SCHEMA, DEFAULT_WORK_SCHEMA, POLICY_ID, decode_credential_base64,
-    is_valid_domain, unpack_email_claims,
+    CREDENTIAL_TTL_SECS, CredentialParams, DEFAULT_SCHOOL_SCHEMA, DEFAULT_WORK_SCHEMA, POLICY_ID,
+    decode_credential_base64, is_valid_domain, unpack_email_claims,
 };
 use std::{path::PathBuf, thread, time::Duration};
 use zeroize::Zeroizing;
@@ -253,7 +252,6 @@ fn ready_enrollment(sessions: &mut Sessions) -> (String, String, String) {
     };
     let resolved = ResolvedOrganization {
         category: Category::Work,
-        category_mask: CATEGORY_WORK,
         organization: Some("Acme".into()),
     };
     let code = sessions
@@ -369,10 +367,9 @@ fn allowlist_supports_dual_lists_auto_routing_hd_pinning_and_blocks_gmail() {
         .resolve("stanford.example", "stanford.example", Some(Category::Work))
         .unwrap();
     assert_eq!(school.category, Category::School);
-    assert_eq!(school.category_mask, CATEGORY_SCHOOL);
     assert_eq!(school.organization.as_deref(), Some("Stanford"));
 
-    // Dual-list domain records bitmask = 3 and honors preferredCategory.
+    // Dual-list domain honors preferredCategory.
     let dual_school = allowlist
         .resolve(
             "hospital.example",
@@ -381,14 +378,12 @@ fn allowlist_supports_dual_lists_auto_routing_hd_pinning_and_blocks_gmail() {
         )
         .unwrap();
     assert_eq!(dual_school.category, Category::School);
-    assert_eq!(dual_school.category_mask, CATEGORY_BOTH);
     assert_eq!(dual_school.organization.as_deref(), Some("Medical School"));
 
     let dual_default = allowlist
         .resolve("hospital.example", "hospital.example", None)
         .unwrap();
     assert_eq!(dual_default.category, Category::Work);
-    assert_eq!(dual_default.category_mask, CATEGORY_BOTH);
 
     // Pinned `hd` enforces tenant match.
     assert!(
@@ -727,7 +722,6 @@ fn issuance_inputs_validate_modulus_and_token_format() {
                 genesis_issued_at: now,
                 expires_at: now + CREDENTIAL_TTL_SECS,
                 verified_at: now,
-                category_mask: CATEGORY_WORK,
             },
         )
         .unwrap();
@@ -828,7 +822,6 @@ fn issuer_keeps_its_key_and_emits_base64_json_credential_with_packed_claims() {
                 genesis_issued_at: now,
                 expires_at: now + CREDENTIAL_TTL_SECS,
                 verified_at: now,
-                category_mask: CATEGORY_WORK,
             },
         )
         .unwrap();
@@ -851,12 +844,30 @@ fn issuer_keeps_its_key_and_emits_base64_json_credential_with_packed_claims() {
     );
     assert_eq!(
         decoded.claims[5],
-        email_poc_runtime::FieldElement::from(u64::from(CATEGORY_WORK))
-    );
-    assert_eq!(
-        decoded.claims[6],
         email_poc_runtime::FieldElement::from(POLICY_ID)
     );
+    assert!(
+        decoded.claims[6..]
+            .iter()
+            .all(|claim| *claim == email_poc_runtime::FieldElement::ZERO)
+    );
+
+    // The schema id alone carries the category; School ID uses the same claim layout.
+    let school = reopened
+        .issue(
+            "owner.demo@stanford.example",
+            CredentialParams {
+                issuer_schema_id: DEFAULT_SCHOOL_SCHEMA,
+                subject: subject.as_field(),
+                genesis_issued_at: now,
+                expires_at: now + CREDENTIAL_TTL_SECS,
+                verified_at: now,
+            },
+        )
+        .unwrap();
+    let school = decode_credential_base64(&school.credential).unwrap();
+    assert_eq!(school.issuer_schema_id, DEFAULT_SCHOOL_SCHEMA);
+    assert_eq!(school.claims[4..], decoded.claims[4..]);
     assert_eq!(&issued.issuer, &key);
 
     #[cfg(unix)]

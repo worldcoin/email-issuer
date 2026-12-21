@@ -139,7 +139,7 @@ test("the issuer uses only identity scopes, protects single-use handoff, and enf
     { id: flow.enrollment.id, verifier: flow.verifier },
     callback.callbackCode,
   );
-  expect(challenge.categoryMask).toBe(1);
+  expect(challenge.category).toBe("work");
   expect(challenge.operation).toBe("enroll");
   expect(challenge.nonce).toMatch(/^0x[0-9a-f]{64}$/);
   expect(challenge.context).toBe(
@@ -308,10 +308,9 @@ test("auto-routes school emails, handles dual-list preferredCategory, and redire
     await autoRouted.request("/challenge", "POST", { callbackCode: school.callbackCode })
   ).json()) as Record<string, unknown>;
   expect(schoolStatus.category).toBe("school");
-  expect(schoolStatus.categoryMask).toBe(2);
   expect(schoolStatus.issuerSchemaId).toBe(65002);
 
-  // Dual-list domain records categoryMask = 3 and honors preferredCategory.
+  // Dual-list domain honors preferredCategory.
   const dual = await start({ preferredCategory: "school" });
   const dualRedirect = await fetch(
     dual.callback({ claims: { email: "doc@hospital.example", hd: "hospital.example" } }),
@@ -322,7 +321,10 @@ test("auto-routes school emails, handles dual-list preferredCategory, and redire
   const dualChallenge = await dual.request("/challenge", "POST", {
     callbackCode: dualReady.callbackCode,
   });
-  expect(((await dualChallenge.json()) as { categoryMask: number }).categoryMask).toBe(3);
+  const dualBody = (await dualChallenge.json()) as Record<string, unknown>;
+  expect(dualBody.category).toBe("school");
+  expect(dualBody.issuerSchemaId).toBe(65002);
+  expect(dualBody).not.toHaveProperty("categoryMask");
 
   // Single-category enrollment rejects mismatched category with &category= hint.
   const workOnly = await start({ subjects: { work: WORK_SUB } });

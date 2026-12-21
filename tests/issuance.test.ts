@@ -46,7 +46,7 @@ async function fixture(
     workSubject?: string;
     schoolSubject?: string;
     issuerSchemaId?: number;
-    categoryMask?: number;
+    claimOverrides?: [number, number][];
     genesisIssuedAt?: number;
     expiresAt?: number;
     rawPayload?: string;
@@ -93,7 +93,7 @@ async function fixture(
           work_subject: options.workSubject,
           school_subject: options.schoolSubject,
           issuer_schema_id: options.issuerSchemaId ?? 65001,
-          category_mask: options.categoryMask ?? 1,
+          claim_overrides: options.claimOverrides,
           genesis_issued_at: options.genesisIssuedAt,
           expires_at: options.expiresAt,
           verified_at: now,
@@ -141,7 +141,7 @@ const validScenarios: [
     "work enrollment with Policy v1 canonicalization",
     "owner.demo@acme.example",
     { email: "Owner.Demo+work+2@ACME.EXAMPLE", hd: "acme.example", azp: "issuance-test", nbf: now },
-    { issuerSchemaId: 65001, categoryMask: 1 },
+    { issuerSchemaId: 65001 },
   ],
   [
     "dual-subject school auto-route reissue preserving earlier genesis and shorter expiry",
@@ -152,7 +152,6 @@ const validScenarios: [
       workSubject,
       schoolSubject,
       issuerSchemaId: 65002,
-      categoryMask: 3,
       genesisIssuedAt: now - 86_400 * 30,
       expiresAt: now + CREDENTIAL_TTL_SECONDS - 86_400 * 30,
     },
@@ -264,6 +263,27 @@ for (const scenario of tamperedScenarios) {
 
       const result = await prove(data.input);
       expect(result.status).not.toBe(0);
+    },
+    90_000,
+  );
+}
+
+// Validly signed credentials whose claims leave the layout: email, verified_at, policy, then zeros.
+const offPolicyClaims: Record<string, [number, number][]> = {
+  "the legacy category bitmask layout": [
+    [5, 2],
+    [6, 1],
+  ],
+  "an extra non-zero claim": [[14, 1]],
+  "a wrong policy": [[5, 2]],
+};
+
+for (const [label, claimOverrides] of Object.entries(offPolicyClaims)) {
+  test(
+    `the issuance circuit rejects a credential with ${label}`,
+    async () => {
+      const data = await fixture({}, "owner.demo@acme.example", { claimOverrides });
+      expect((await prove(data.input)).status).not.toBe(0);
     },
     90_000,
   );

@@ -456,7 +456,6 @@ impl Sessions {
             context: operation.context_field().to_string(),
             operation,
             category: ready.resolved.category,
-            category_mask: ready.resolved.category_mask,
             organization: ready.resolved.organization.clone(),
             issuer_schema_id: ready.issuer_schema_id,
             expires_at: format_rfc3339(expires_unix),

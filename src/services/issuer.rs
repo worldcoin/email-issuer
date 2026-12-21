@@ -20,7 +20,6 @@ pub struct Issuer {
 #[serde(rename_all = "camelCase")]
 pub struct CompletedCredential {
     pub category: Category,
-    pub category_mask: u8,
     pub issuer_schema_id: u64,
     pub environment: Environment,
     pub provider: Provider,

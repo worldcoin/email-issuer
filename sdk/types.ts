@@ -48,7 +48,6 @@ export interface EnrollmentChallenge extends BindingChallenge {
   challengeId: string;
   operation: Operation;
   category: Category;
-  categoryMask: number;
   organization?: string;
   issuerSchemaId: number;
   expiresAt: string;
@@ -74,7 +73,6 @@ export interface IssuanceSummary {
 
 export interface IssuedCredentialResult {
   category: Category;
-  categoryMask: number;
   issuerSchemaId: number;
   environment: Environment;
   provider: Provider;
@@ -103,7 +101,6 @@ export interface Fixture {
   email: string;
   domain: string;
   issuerSchemaId: number;
-  categoryMask: number;
   factor: string;
   credential: Record<string, unknown>;
   issuer: PublicKeyCoords;

@@ -3,7 +3,8 @@ use email_issuer::{
     services::{google::GoogleEvidence, issuance::inputs, issuer::Issuer},
 };
 use email_poc_runtime::{
-    CATEGORY_WORK, CREDENTIAL_TTL_SECS, CredentialParams, DEFAULT_WORK_SCHEMA,
+    CREDENTIAL_TTL_SECS, CredentialParams, DEFAULT_WORK_SCHEMA, EdDSAPrivateKey, FieldElement,
+    credential::encode_credential_base64, decode_credential_base64,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -22,13 +23,14 @@ struct FixtureRequest {
     school_subject: Option<String>,
     #[serde(default)]
     issuer_schema_id: Option<u64>,
-    #[serde(default)]
-    category_mask: Option<u8>,
     verified_at: u64,
     #[serde(default)]
     genesis_issued_at: Option<u64>,
     #[serde(default)]
     expires_at: Option<u64>,
+    /// `(index, value)` pairs written into the claims and re-signed, to build off-policy credentials.
+    #[serde(default)]
+    claim_overrides: Vec<(usize, u64)>,
     modulus: Vec<u8>,
 }
 
@@ -48,7 +50,7 @@ fn main() -> anyhow::Result<()> {
             .map(Subject::parse)
             .transpose()?,
     };
-    let issued = issuer.issue(
+    let mut issued = issuer.issue(
         &request.email,
         CredentialParams {
             issuer_schema_id: request.issuer_schema_id.unwrap_or(DEFAULT_WORK_SCHEMA),
@@ -58,9 +60,19 @@ fn main() -> anyhow::Result<()> {
                 .expires_at
                 .unwrap_or(request.verified_at + CREDENTIAL_TTL_SECS),
             verified_at: request.verified_at,
-            category_mask: request.category_mask.unwrap_or(CATEGORY_WORK),
         },
     )?;
+    if !request.claim_overrides.is_empty() {
+        let mut credential =
+            decode_credential_base64(&issued.credential).map_err(anyhow::Error::msg)?;
+        for (index, value) in request.claim_overrides {
+            credential.claims[index] = FieldElement::from(value);
+        }
+        let credential = credential
+            .sign(&EdDSAPrivateKey::from_bytes([0x42; 32]))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        issued.credential = encode_credential_base64(&credential).map_err(anyhow::Error::msg)?;
+    }
 
     let domain = issued.domain.clone();
     let evidence = GoogleEvidence {

@@ -140,8 +140,7 @@ mod tests {
     use super::*;
     use crate::{
         credential::{
-            issue_credential, CredentialParams, CATEGORY_WORK, CREDENTIAL_TTL_SECS,
-            DEFAULT_WORK_SCHEMA,
+            issue_credential, CredentialParams, CREDENTIAL_TTL_SECS, DEFAULT_WORK_SCHEMA,
         },
         fixture::fixture,
     };
@@ -180,7 +179,6 @@ mod tests {
                 genesis_issued_at: now,
                 expires_at: now + CREDENTIAL_TTL_SECS,
                 verified_at: now,
-                category_mask: CATEGORY_WORK,
             },
         )
         .unwrap();

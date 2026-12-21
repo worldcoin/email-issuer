@@ -27,7 +27,6 @@ const expiredNow = String(Number(fixture.credential.expires_at) + 1);
 
 const liveFixture: LiveProofInputs = {
   category: "work",
-  categoryMask: fixture.categoryMask,
   issuerSchemaId: fixture.issuerSchemaId,
   environment: "staging",
   provider: "google",

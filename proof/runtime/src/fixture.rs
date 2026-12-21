@@ -1,5 +1,5 @@
 use crate::credential::{
-    build_signed_credential, CredentialParams, PublicKeyCoords, CATEGORY_WORK, DEFAULT_WORK_SCHEMA,
+    build_signed_credential, CredentialParams, PublicKeyCoords, DEFAULT_WORK_SCHEMA,
 };
 use eddsa_babyjubjub::EdDSAPrivateKey;
 use serde_json::{json, Value};
@@ -49,7 +49,6 @@ pub fn fixture() -> Value {
             genesis_issued_at: now,
             expires_at: 1_924_992_000,
             verified_at: now,
-            category_mask: CATEGORY_WORK,
         },
         Some(1),
     )
@@ -74,7 +73,6 @@ pub fn fixture() -> Value {
         "email": FIXTURE_EMAIL,
         "domain": FIXTURE_DOMAIN,
         "issuerSchemaId": DEFAULT_WORK_SCHEMA,
-        "categoryMask": CATEGORY_WORK,
         "credential": credential,
         "factor": factor.to_string(),
         "issuer": PublicKeyCoords::from(&issuer.public()),

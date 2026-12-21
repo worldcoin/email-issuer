@@ -119,10 +119,8 @@ pub fn verify(
     assert(signed.associated_data_hash == 0, "unexpected associated data");
     claims[4].assert_max_bit_size::<64>();
     assert((claims[4] as u64) <= (request.now as u64), "verification time is in the future");
-    claims[5].assert_max_bit_size::<2>();
-    assert(claims[5] != 0, "invalid category bitmask");
-    assert(claims[6] == POLICY_ID, "wrong policy");
-    for i in 7..15 {
+    assert(claims[5] == POLICY_ID, "wrong policy");
+    for i in 6..15 {
         assert(claims[i] == 0, "unexpected claim");
     }
 

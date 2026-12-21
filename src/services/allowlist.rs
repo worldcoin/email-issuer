@@ -1,8 +1,6 @@
 use crate::{config::non_empty_env, requests::Category};
 use anyhow::{Context, ensure};
-use email_poc_runtime::{
-    CATEGORY_BOTH, CATEGORY_SCHOOL, CATEGORY_WORK, is_consumer_gmail_domain, is_valid_domain,
-};
+use email_poc_runtime::{is_consumer_gmail_domain, is_valid_domain};
 use serde::Deserialize;
 use std::{collections::HashMap, path::Path};
 
@@ -17,7 +15,6 @@ type DomainIndex = HashMap<String, Vec<AllowlistEntry>>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedOrganization {
     pub category: Category,
-    pub category_mask: u8,
     pub organization: Option<String>,
 }
 
@@ -99,7 +96,7 @@ impl Allowlist {
     /// Resolves a verified Workspace `(domain, hd)` against the `work` and `school` allowlists.
     ///
     /// Single-list matches auto-route regardless of `preferred`; dual-list matches honor
-    /// `preferred` (defaulting to `Category::Work`) with `category_mask = 3`.
+    /// `preferred` (defaulting to `Category::Work`).
     pub fn resolve(
         &self,
         domain: &str,
@@ -122,7 +119,6 @@ impl Allowlist {
                 };
                 Some(ResolvedOrganization {
                     category,
-                    category_mask: CATEGORY_BOTH,
                     organization: primary
                         .organization
                         .clone()
@@ -131,12 +127,10 @@ impl Allowlist {
             }
             (Some(work), None) => Some(ResolvedOrganization {
                 category: Category::Work,
-                category_mask: CATEGORY_WORK,
                 organization: work.organization.clone(),
             }),
             (None, Some(school)) => Some(ResolvedOrganization {
                 category: Category::School,
-                category_mask: CATEGORY_SCHOOL,
                 organization: school.organization.clone(),
             }),
             (None, None) => None,
