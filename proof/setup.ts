@@ -10,7 +10,7 @@ const wasmBindgen = join(tools, "bin/wasm-bindgen");
 const manifestPath = join(root, "proof/artifacts.json");
 
 const versions = {
-  protocol: "3e1060481d555290b15002f7b5a90f9f41145eab",
+  protocol: "aa064d1f9179dcdbcec773bf34a67d8bbf406714",
   provekit: "00cbd7daba13e6ee1ee05d0b4a096a9ea0427ac4",
   nativeToolchain: "nightly-2026-03-04",
   wasmToolchain: "nightly-2026-11-09",
@@ -31,9 +31,11 @@ const trackedArtifacts = [
   "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/credential.nr",
   "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/lib.nr",
   "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/merkle.nr",
+  "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/oprf.nr",
   "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/session.nr",
   "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/tests.nr",
   "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/types.nr",
+  "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/utils.nr",
   "proof/.tools/world-id-protocol/crates/proof/noir/world-id-components/src/var_hash.nr",
   "artifacts/email.pkp",
   "artifacts/email.pkv",

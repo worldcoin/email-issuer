@@ -107,9 +107,9 @@ pub fn verify(
         credential::CredentialPublic {
             cred_pk: issuer,
             issuer_schema_id,
-            issuer_version: ISSUER_VERSION,
             genesis_issued_at_min: 0,
         },
+        ISSUER_VERSION,
         request.now,
         leaf,
         signed,

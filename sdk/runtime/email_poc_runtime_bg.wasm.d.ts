@@ -25,7 +25,7 @@ export const wbg_rayon_poolbuilder_build: (a: number) => void;
 export const wbg_rayon_poolbuilder_numThreads: (a: number) => number;
 export const wbg_rayon_poolbuilder_receiver: (a: number) => number;
 export const wbg_rayon_start_worker: (a: number) => void;
-export const wasm_bindgen_cca0b067ce218329___convert__closures_____invoke___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined_______true_: (a: number, b: number, c: number, d: number) => void;
+export const wasm_bindgen_7a0cb6651925dc24___convert__closures_____invoke___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined_______true_: (a: number, b: number, c: number, d: number) => void;
 export const memory: WebAssembly.Memory;
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
