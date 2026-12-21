@@ -31,6 +31,8 @@ export interface ProofRequest {
   nonce: string;
   audience: string;
   now: string;
+  /** Required lower bound on the credential's `genesis_issued_at` (Unix seconds). Defaults to `"0"`. */
+  genesisIssuedAtMin?: string;
   domain: string;
   discloseEmail: boolean;
   issuerSchemaId?: number;
@@ -261,6 +263,7 @@ export function circuitRequest(request: ProofRequest, email: string) {
     nonce: request.nonce,
     audience: request.audience,
     now: request.now,
+    genesis_issued_at_min: request.genesisIssuedAtMin ?? "0",
     domain_len: domainBytes.length,
     domain: padded(request.domain, DOMAIN_MAX),
     disclose_email: request.discloseEmail,

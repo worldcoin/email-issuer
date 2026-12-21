@@ -113,6 +113,7 @@ export async function startVerifier(options: VerifierOptions = {}) {
       issuerSchemaId?: unknown;
       accountRoot?: unknown;
       holderCommitment?: unknown;
+      genesisIssuedAtMin?: unknown;
     };
     if (
       !input ||
@@ -122,6 +123,14 @@ export async function startVerifier(options: VerifierOptions = {}) {
       typeof input.discloseEmail !== "boolean"
     ) {
       throw new HttpError(400, "Enter a lowercase domain and a disclosure choice.");
+    }
+    const genesisIssuedAtMin = input.genesisIssuedAtMin ?? 0;
+    if (
+      typeof genesisIssuedAtMin !== "number" ||
+      !Number.isSafeInteger(genesisIssuedAtMin) ||
+      genesisIssuedAtMin < 0
+    ) {
+      throw new HttpError(400, "Invalid minimum enrollment time.");
     }
 
     const live = input.holderCommitment !== undefined;
@@ -164,6 +173,7 @@ export async function startVerifier(options: VerifierOptions = {}) {
       nonce,
       audience,
       now: String(now),
+      genesisIssuedAtMin: String(genesisIssuedAtMin),
       domain: input.domain,
       discloseEmail: input.discloseEmail,
       issuerSchemaId,

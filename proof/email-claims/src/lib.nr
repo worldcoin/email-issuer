@@ -16,6 +16,8 @@ pub struct Request {
     pub nonce: Field,
     pub audience: Field,
     pub now: Field,
+    /// Verifier-chosen bound: the proof requires `genesis_issued_at_min <= genesis_issued_at`.
+    pub genesis_issued_at_min: Field,
     pub domain_len: u32,
     pub domain: [u8; DOMAIN_MAX],
     pub disclose_email: bool,
@@ -107,7 +109,7 @@ pub fn verify(
         credential::CredentialPublic {
             cred_pk: issuer,
             issuer_schema_id,
-            genesis_issued_at_min: 0,
+            genesis_issued_at_min: request.genesis_issued_at_min,
         },
         ISSUER_VERSION,
         request.now,

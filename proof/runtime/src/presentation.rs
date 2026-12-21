@@ -38,7 +38,12 @@ struct SignedCredentialWitness {
 }
 
 /// Builds the Noir witness map for either the live World ID circuit or the standalone fixture circuit.
-pub fn inputs(request: Value, data: Value) -> Result<Value, String> {
+pub fn inputs(mut request: Value, data: Value) -> Result<Value, String> {
+    let request_fields = request.as_object_mut().ok_or("Invalid proof request")?;
+    // Requests that predate `genesis_issued_at_min` keep accepting any enrollment time.
+    request_fields
+        .entry("genesis_issued_at_min")
+        .or_insert_with(|| json!("0"));
     let data: WitnessData = serde_json::from_value(data)
         .map_err(|e| format!("Invalid credential witness data: {e}"))?;
     let is_live = data.binding.as_deref() == Some("world-id");
@@ -157,6 +162,7 @@ mod tests {
     #[test]
     fn builds_fixture_and_live_witness_inputs() {
         let fixture_inputs = inputs(sample_request(), fixture()).unwrap();
+        assert_eq!(fixture_inputs["request"]["genesis_issued_at_min"], "0");
         assert!(fixture_inputs["account"]["sig"]["s"].is_string());
         assert_eq!(fixture_inputs["email_len"], 22);
         assert_eq!(fixture_inputs["issuer_schema_id"], "65001");
@@ -185,7 +191,13 @@ mod tests {
         live["holder_blinder"] = json!("456");
         live["leaf_index"] = json!("1");
 
-        let live_inputs = inputs(sample_request(), live).unwrap();
+        let mut request = sample_request();
+        request["genesis_issued_at_min"] = json!("1700000000");
+        let live_inputs = inputs(request, live).unwrap();
+        assert_eq!(
+            live_inputs["request"]["genesis_issued_at_min"],
+            "1700000000"
+        );
         assert_eq!(live_inputs["leaf_index"], "1");
         assert_eq!(live_inputs["email_len"], 18);
         assert_eq!(live_inputs["issuer_schema_id"], "65001");

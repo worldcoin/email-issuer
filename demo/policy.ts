@@ -10,8 +10,8 @@ import {
 import { decodePublicInputs } from "./verification";
 
 // Public input layout emitted by `proof/circuit` and `proof/live-circuit`:
-// [nonce, audience, now, domain_len, domain[63], disclose_email, disclosed_email_len, disclosed_email[96], issuer.x, issuer.y, issuer_schema_id, holder]
-const DOMAIN_BYTES_START = 4;
+// [nonce, audience, now, genesis_issued_at_min, domain_len, domain[63], disclose_email, disclosed_email_len, disclosed_email[96], issuer.x, issuer.y, issuer_schema_id, holder]
+const DOMAIN_BYTES_START = 5;
 const DISCLOSE_FLAG_INDEX = DOMAIN_BYTES_START + DOMAIN_MAX;
 const EMAIL_LEN_INDEX = DISCLOSE_FLAG_INDEX + 1;
 const EMAIL_BYTES_START = EMAIL_LEN_INDEX + 1;
@@ -40,6 +40,7 @@ export function checkPublicInputs(
     parseFieldElement(request.nonce, "nonce"),
     parseFieldElement(request.audience, "audience"),
     parseFieldElement(request.now, "timestamp"),
+    parseFieldElement(request.genesisIssuedAtMin ?? 0, "genesis issued at minimum"),
     BigInt(domainByteLength),
     ...padded(request.domain, DOMAIN_MAX).map(BigInt),
     request.discloseEmail ? 1n : 0n,
