@@ -54,15 +54,9 @@ export interface CredentialAccepted {
 export type EnrollmentStatus =
   | { status: "created"; expiresAt: string }
   | { status: "authorizing"; expiresAt: string }
-  | {
-      status: "ready";
-      category: Category;
-      categoryMask: number;
-      issuerSchemaId: number;
-      operation: Operation;
-      organization?: string;
-      expiresAt: string;
-    }
+  // Email-derived details (category, organization) come from `challenge()`, which needs the
+  // callback code from the return redirect.
+  | { status: "ready"; operation: Operation; expiresAt: string }
   | {
       status: "processing";
       category: Category;
@@ -71,6 +65,45 @@ export type EnrollmentStatus =
     }
   | { status: "completed"; result: IssuedCredentialResult }
   | ({ status: "failed" } & ApiErrorBody);
+
+/** Query parameters the issuer appends to `returnUrl` after Google sign-in. */
+export type SignInCallback =
+  | { status: "ready"; category: Category; callbackCode: string }
+  | { status: "cancelled" }
+  | { status: "failed"; error: string; category?: Category };
+
+/**
+ * Parses the return redirect that the wallet's own auth session (ASWebAuthenticationSession,
+ * Custom Tabs, or a Universal Link / App Link) received. Pass `callbackCode` to `challenge()`.
+ */
+export function parseSignInCallback(returnUrl: string | URL): SignInCallback {
+  const params = new URL(returnUrl).searchParams;
+  const status = params.get("status");
+  const category = params.get("category");
+  const isCategory = (value: string | null): value is Category =>
+    value === "work" || value === "school";
+  if (params.get("provider") !== "google") {
+    throw new Error("The return URL is not a Google sign-in callback.");
+  }
+  if (status === "ready") {
+    const callbackCode = params.get("callbackCode");
+    if (!callbackCode || !isCategory(category)) {
+      throw new Error("The sign-in callback is missing its callback code or category.");
+    }
+    return { status, category, callbackCode };
+  }
+  if (status === "cancelled") {
+    return { status };
+  }
+  if (status === "failed") {
+    return {
+      status,
+      error: params.get("error") ?? "provider_error",
+      ...(isCategory(category) ? { category } : {}),
+    };
+  }
+  throw new Error("The sign-in callback has an unknown status.");
+}
 
 export class IssuerApiError extends Error {
   constructor(
@@ -139,8 +172,15 @@ export class EmailIssuer {
     return this.session<EnrollmentStatus>(enrollment, "", "GET", undefined, signal);
   }
 
-  challenge(enrollment: Enrollment, signal?: AbortSignal) {
-    return this.session<EnrollmentChallenge>(enrollment, "/challenge", "POST", undefined, signal);
+  /** `callbackCode` comes from the return redirect; see `parseSignInCallback`. */
+  challenge(enrollment: Enrollment, callbackCode: string, signal?: AbortSignal) {
+    return this.session<EnrollmentChallenge>(
+      enrollment,
+      "/challenge",
+      "POST",
+      { callbackCode },
+      signal,
+    );
   }
 
   submitCredential(

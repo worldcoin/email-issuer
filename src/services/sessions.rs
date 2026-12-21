@@ -75,6 +75,7 @@ pub struct ReadyState {
     pub enrollment: Zeroizing<[u8; 32]>,
     pub resolved: ResolvedOrganization,
     pub issuer_schema_id: u64,
+    callback_code_digest: String,
     challenge: Option<ActiveChallenge>,
 }
 
@@ -163,13 +164,10 @@ pub enum EnrollmentStatusView {
     Authorizing {
         expires_at: String,
     },
+    /// Omits everything derived from the signed-in email: the bearer alone does not prove that
+    /// its holder received the callback redirect. `/challenge` returns those details.
     Ready {
-        category: Category,
-        category_mask: u8,
-        issuer_schema_id: u64,
         operation: Operation,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        organization: Option<String>,
         expires_at: String,
     },
     Processing {
@@ -264,12 +262,8 @@ impl Sessions {
             Stage::HandoffIssued { .. } | Stage::Authorizing(_) | Stage::Exchanging => {
                 EnrollmentStatusView::Authorizing { expires_at }
             }
-            Stage::Ready(ready) | Stage::Verifying(ready) => EnrollmentStatusView::Ready {
-                category: ready.resolved.category,
-                category_mask: ready.resolved.category_mask,
-                issuer_schema_id: ready.issuer_schema_id,
+            Stage::Ready(_) | Stage::Verifying(_) => EnrollmentStatusView::Ready {
                 operation: session.operation,
-                organization: ready.resolved.organization.clone(),
                 expires_at,
             },
             Stage::Processing {
@@ -389,6 +383,9 @@ impl Sessions {
         })
     }
 
+    /// Moves an `Exchanging` session to `Ready` and returns a fresh callback code for the return
+    /// redirect. Only the code's digest is kept. `/challenge` requires the code together with the
+    /// bearer, so a party that holds the bearer but not the redirect cannot continue.
     pub fn complete_authorization(
         &mut self,
         id: &str,
@@ -396,24 +393,24 @@ impl Sessions {
         enrollment: Zeroizing<[u8; 32]>,
         resolved: ResolvedOrganization,
         issuer_schema_id: u64,
-    ) -> bool {
+    ) -> Option<Zeroizing<String>> {
         self.prune();
         let ttl = self.ttl;
-        let Some(session) = self.entries.get_mut(id) else {
-            return false;
-        };
+        let session = self.entries.get_mut(id)?;
         if !matches!(session.stage, Stage::Exchanging) {
-            return false;
+            return None;
         }
+        let callback_code = Zeroizing::new(random_token());
         session.set_expiry(ttl);
         session.stage = Stage::Ready(Box::new(ReadyState {
             evidence,
             enrollment,
             resolved,
             issuer_schema_id,
+            callback_code_digest: digest(&callback_code),
             challenge: None,
         }));
-        true
+        Some(callback_code)
     }
 
     pub fn fail(&mut self, id: &str, error: ErrorBody) {
@@ -425,7 +422,16 @@ impl Sessions {
     }
 
     /// Generates a fresh, single-use WIP-103 §3.3/§3.4 ownership challenge for a `Ready` enrollment.
-    pub fn issue_challenge(&mut self, id: &str, verifier: &str) -> Result<BindingChallenge> {
+    ///
+    /// Requires the callback code from this enrollment's return redirect. The code stays valid
+    /// while the enrollment is `Ready`, so a client can request a new challenge after a
+    /// recoverable proof failure. It stops working when the enrollment leaves `Ready`.
+    pub fn issue_challenge(
+        &mut self,
+        id: &str,
+        verifier: &str,
+        callback_code: &str,
+    ) -> Result<BindingChallenge> {
         let session = self.authenticate_mut(id, verifier)?;
         let operation = session.operation;
         let Stage::Ready(ready) = &mut session.stage else {
@@ -435,6 +441,14 @@ impl Sessions {
                 false,
             ));
         };
+        verify_secret_digest(
+            callback_code,
+            &ready.callback_code_digest,
+            Error::unauthorized(
+                "invalid_callback_code",
+                "The sign-in callback code is invalid. Start sign-in again.",
+            ),
+        )?;
         let (expires, expires_unix) = expiry(CHALLENGE_LIFETIME);
         let challenge = BindingChallenge {
             challenge_id: random_token(),
@@ -442,6 +456,8 @@ impl Sessions {
             context: operation.context_field().to_string(),
             operation,
             category: ready.resolved.category,
+            category_mask: ready.resolved.category_mask,
+            organization: ready.resolved.organization.clone(),
             issuer_schema_id: ready.issuer_schema_id,
             expires_at: format_rfc3339(expires_unix),
         };

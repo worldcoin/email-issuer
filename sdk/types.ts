@@ -46,6 +46,8 @@ export interface EnrollmentChallenge extends BindingChallenge {
   challengeId: string;
   operation: Operation;
   category: Category;
+  categoryMask: number;
+  organization?: string;
   issuerSchemaId: number;
   expiresAt: string;
 }

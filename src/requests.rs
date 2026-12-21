@@ -194,8 +194,17 @@ pub struct BindingChallenge {
     pub context: String,
     pub operation: Operation,
     pub category: Category,
+    pub category_mask: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
     pub issuer_schema_id: u64,
     pub expires_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChallengeRequest {
+    pub callback_code: String,
 }
 
 #[derive(Deserialize)]

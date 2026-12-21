@@ -160,22 +160,23 @@ async fn callback(
     }
 
     let issuer_schema_id = state.config.schema_id_for(category);
-    if state.lock_sessions().complete_authorization(
+    let callback_code = state.lock_sessions().complete_authorization(
         &taken.id,
         evidence,
         taken.attempt.enrollment.clone(),
         resolved,
         issuer_schema_id,
-    ) {
-        redirect(
+    );
+    match callback_code {
+        // Only the success redirect carries the callback code.
+        Some(code) => redirect(
             &state,
             taken.return_url,
             "ready",
-            &[("category", category.as_str())],
+            &[("category", category.as_str()), ("callbackCode", &code)],
             jar,
-        )
-    } else {
-        redirect_failed(&state, taken.return_url, "enrollment_expired", None, jar)
+        ),
+        None => redirect_failed(&state, taken.return_url, "enrollment_expired", None, jar),
     }
 }
 

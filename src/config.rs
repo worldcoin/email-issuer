@@ -117,6 +117,12 @@ impl Config {
         );
         for url in &self.return_urls {
             validate_return_url(url)?;
+            // The return redirect carries the callback code. In production only verified
+            // HTTPS Universal Links / App Links may receive it; any app can claim a custom scheme.
+            ensure!(
+                !self.environment.is_production() || url.scheme() == "https",
+                "RETURN_URLS must use HTTPS (Universal Links / App Links) when ENVIRONMENT=production"
+            );
         }
         for origin in &self.cors_origins {
             ensure_web_url(origin, true, "CORS_ORIGINS")?;
