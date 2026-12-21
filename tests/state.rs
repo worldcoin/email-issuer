@@ -4,7 +4,7 @@ use email_issuer::{
     config::{parse_hex_key_32, parse_u64_dec_or_hex},
     requests::{Category, Environment, Operation, Provider, Subject, Subjects},
     services::{
-        allowlist::Allowlist,
+        allowlist::{Allowlist, ResolvedOrganization},
         google::{GoogleClient, GoogleError, GoogleEvidence, canonicalize_google_email},
         issuance::{compute_barrett_redc, inputs},
         issuer::Issuer,
@@ -139,7 +139,10 @@ fn enrollment_capacity_recovers_after_expiry() {
         None,
         Operation::Enroll,
     );
-    assert_eq!(overflow.unwrap_err().status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        overflow.err().unwrap().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
 
     thread::sleep(Duration::from_millis(30));
     assert!(
@@ -215,6 +218,119 @@ fn in_flight_oauth_exchange_preserves_polling_and_blocks_replay() {
             .take_authorizing_attempt(&state, Some(&cookie))
             .is_none()
     );
+}
+
+/// Runs one enrollment through a completed Google callback. Returns the bearer secret and the
+/// callback code that only the receiver of the return redirect sees.
+fn ready_enrollment(sessions: &mut Sessions) -> (String, String, String) {
+    let secret = random_token();
+    let (id, _) = sessions
+        .create(
+            digest(&secret),
+            "http://localhost:4173/email-poc".parse().unwrap(),
+            Provider::Google,
+            sample_subjects(),
+            None,
+            Operation::Enroll,
+        )
+        .unwrap();
+    let (token, _) = sessions.issue_handoff(&id, &secret).unwrap();
+    let (state, cookie) = {
+        let attempt = sessions.consume_handoff(&id, &token).unwrap();
+        (attempt.state.clone(), attempt.cookie.clone())
+    };
+    // The callback presents only the browser's state and cookie, never the bearer.
+    let taken = sessions
+        .take_authorizing_attempt(&state, Some(&cookie))
+        .unwrap();
+    let evidence = GoogleEvidence {
+        email: "victim@acme.example".into(),
+        domain: "acme.example".into(),
+        hd: "acme.example".into(),
+        token: "token".into(),
+        modulus: vec![1],
+        verified_at: 1,
+    };
+    let resolved = ResolvedOrganization {
+        category: Category::Work,
+        category_mask: CATEGORY_WORK,
+        organization: Some("Acme".into()),
+    };
+    let code = sessions
+        .complete_authorization(
+            &id,
+            evidence,
+            taken.attempt.enrollment.clone(),
+            resolved,
+            65_001,
+        )
+        .unwrap();
+    (id, secret, code.to_string())
+}
+
+#[test]
+fn challenge_requires_the_callback_code_of_the_same_enrollment() {
+    let mut sessions = Sessions::default();
+    let (id, secret, code) = ready_enrollment(&mut sessions);
+    let (other_id, other_secret, other_code) = ready_enrollment(&mut sessions);
+
+    // The bearer alone sees neither the email nor details derived from it.
+    let status = serde_json::to_value(sessions.status(&id, &secret).unwrap()).unwrap();
+    assert_eq!(
+        status,
+        serde_json::json!({ "status": "ready", "operation": "enroll", "expiresAt": status["expiresAt"] })
+    );
+
+    // Phishing: the bearer holder never received the redirect, so a missing, guessed, or
+    // foreign callback code cannot unlock the challenge.
+    for wrong in ["", "x", &random_token(), &other_code] {
+        let err = sessions.issue_challenge(&id, &secret, wrong).err().unwrap();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "invalid_callback_code");
+    }
+    assert!(
+        sessions
+            .begin_verification(&id, &secret, sample_subject())
+            .is_err()
+    );
+    // The right code still needs the right bearer.
+    assert_eq!(
+        sessions
+            .issue_challenge(&id, &other_secret, &code)
+            .err()
+            .unwrap()
+            .code,
+        "invalid_verifier"
+    );
+
+    let challenge = sessions.issue_challenge(&id, &secret, &code).unwrap();
+    assert_eq!(challenge.category, Category::Work);
+    assert_eq!(challenge.organization.as_deref(), Some("Acme"));
+
+    // The code stays valid while the enrollment is ready, so a recoverable proof failure can
+    // request a fresh challenge.
+    sessions
+        .begin_verification(&id, &secret, sample_subject())
+        .unwrap();
+    sessions.cancel_verification(&id);
+    sessions.issue_challenge(&id, &secret, &code).unwrap();
+
+    // Once the enrollment leaves `Ready`, the code is no longer accepted.
+    sessions
+        .begin_verification(&id, &secret, sample_subject())
+        .unwrap();
+    sessions.enter_processing(&id).unwrap();
+    assert_eq!(
+        sessions
+            .issue_challenge(&id, &secret, &code)
+            .err()
+            .unwrap()
+            .code,
+        "enrollment_not_ready"
+    );
+    sessions
+        .issue_challenge(&other_id, &other_secret, &other_code)
+        .unwrap();
 }
 
 #[test]
@@ -309,14 +425,16 @@ fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Renew, t0)
-            .unwrap_err()
+            .err()
+            .unwrap()
             .code,
         "reservation_not_found"
     );
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Reissue, t0)
-            .unwrap_err()
+            .err()
+            .unwrap()
             .code,
         "reservation_not_found"
     );
@@ -328,14 +446,16 @@ fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0)
-            .unwrap_err()
+            .err()
+            .unwrap()
             .code,
         "issuance_in_progress"
     );
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, t0)
-            .unwrap_err()
+            .err()
+            .unwrap()
             .code,
         "email_already_claimed"
     );
@@ -360,14 +480,16 @@ fn reservations_enforce_lifecycle_rollback_expiry_and_schema_isolation() {
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_a, Operation::Enroll, t0 + 10)
-            .unwrap_err()
+            .err()
+            .unwrap()
             .code,
         "email_already_enrolled"
     );
     assert_eq!(
         reservations
             .begin(u, DEFAULT_WORK_SCHEMA, &sub_b, Operation::Enroll, t0 + 10)
-            .unwrap_err()
+            .err()
+            .unwrap()
             .code,
         "email_already_claimed"
     );
@@ -552,9 +674,35 @@ fn config_validation_supports_mobile_schemes_hex_schemas_and_production_guards()
         issuer_secret_signing_key: Some(Zeroizing::new([1; 32])),
         uniqueness_key: Some(Zeroizing::new([2; 32])),
         issuance_s3_bucket: Some("world-email-issuances-prod".into()),
+        return_urls: vec!["https://wallet.world.org/email-poc".parse().unwrap()],
         ..valid_config()
     };
     assert!(valid_prod.validate().is_ok());
+
+    // Production return URLs receive the callback code, so only HTTPS app links are allowed.
+    for non_https in [
+        "worldid://email-callback",
+        "http://localhost:4173/email-poc",
+        "http://127.0.0.1:4173/email-poc",
+    ] {
+        let cfg = Config {
+            return_urls: vec![
+                "https://wallet.world.org/email-poc".parse().unwrap(),
+                non_https.parse().unwrap(),
+            ],
+            environment: Environment::Production,
+            public_url: "https://email-issuer.world.org".parse().unwrap(),
+            google_client: valid_prod.google_client.clone(),
+            issuer_secret_signing_key: Some(Zeroizing::new([1; 32])),
+            uniqueness_key: Some(Zeroizing::new([2; 32])),
+            issuance_s3_bucket: Some("world-email-issuances-prod".into()),
+            ..valid_config()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "expected production to reject {non_https}"
+        );
+    }
 }
 
 #[test]

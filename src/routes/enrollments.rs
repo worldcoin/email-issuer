@@ -3,8 +3,8 @@ use crate::{
     AppState,
     error::{Error, Result},
     requests::{
-        BindingChallenge, Category, EnrollmentRequest, Environment, OwnershipSubmission, Subject,
-        Subjects,
+        BindingChallenge, Category, ChallengeRequest, EnrollmentRequest, Environment,
+        OwnershipSubmission, Subject, Subjects,
     },
     services::{
         issuer::CompletedCredential,
@@ -135,10 +135,12 @@ async fn challenge(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    Json(input): Json<ChallengeRequest>,
 ) -> Result<Json<BindingChallenge>> {
-    let binding = state
-        .lock_sessions()
-        .issue_challenge(&id, bearer(&headers)?)?;
+    let binding =
+        state
+            .lock_sessions()
+            .issue_challenge(&id, bearer(&headers)?, &input.callback_code)?;
     Ok(Json(binding))
 }
 

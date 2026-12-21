@@ -43,7 +43,7 @@ Copy `.env.example` to `.env` and fill in at least Google OAuth credentials (`GO
 | `ENVIRONMENT` | `staging` or `production` (production also requires HTTPS, S3 bucket, and non-empty allowlist) | `staging` |
 | `LISTEN_ADDR` | Bind address | `127.0.0.1:4180` |
 | `PUBLIC_URL` | Public origin (`https://` requires provisioned Google OAuth, signing, and uniqueness keys) | `http://localhost:4180` |
-| `RETURN_URLS` | Comma-separated exact return URLs allowed on `POST /v1/enrollments` (HTTPS, loopback HTTP, or native URI schemes such as `worldid://email-callback`) | `http://localhost:4173/email-poc` |
+| `RETURN_URLS` | Comma-separated exact return URLs allowed on `POST /v1/enrollments` (HTTPS, loopback HTTP, or native URI schemes such as `worldid://email-callback`; `ENVIRONMENT=production` allows only HTTPS Universal Links / App Links) | `http://localhost:4173/email-poc` |
 | `CORS_ORIGINS` | Additional browser origins permitted for CORS | *(derived from HTTP/HTTPS `RETURN_URLS`)* |
 | `WORLD_ID_GATEWAY_URL` | World ID Registry root-freshness endpoint | `https://gateway.id-infra.worldcoin.dev/is-valid-root` |
 | `ISSUER_SCHEMA_ID_WORK` | Work ID `issuer_schema_id` (decimal or `0x` hex) | `65001` |
@@ -55,6 +55,22 @@ Copy `.env.example` to `.env` and fill in at least Google OAuth credentials (`GO
 | `ALLOWLIST_PATH` / `ALLOWLIST_JSON` / `ALLOWLIST_WORK` / `ALLOWLIST_SCHOOL` | Mutually exclusive sources for separate `work` and `school` allowlists (consumer `gmail.com` / `googlemail.com` are rejected) | *(empty; `/ready` returns 503)* |
 | `PROVEKIT_CLI`, `OWNERSHIP_KEY`, `ISSUANCE_PROVER`, `ISSUANCE_VERIFIER` | Paths to `provekit-cli` and `.pkp`/`.pkv` artifacts | `proof/.tools/bin/provekit-cli`, `artifacts/*.pk{p,v}` |
 | `LOG_FORMAT` | Log output format (`plain` or `json`; ANSI stripped off-TTY) | `plain` (`json` in container) |
+
+## Sign-in callback code
+
+The enrollment bearer does not prove that its holder completed Google sign-in: any browser can open the start link. After a successful sign-in, the issuer redirects to `returnUrl` with `provider=google&status=ready&category=<work|school>&callbackCode=<code>`. Failure and cancel redirects never include `callbackCode`.
+
+The wallet must open the start link in its own auth session (`ASWebAuthenticationSession`, Custom Tabs, or a Universal Link / App Link), read `callbackCode` from the return URL, and send it with the bearer:
+
+```http
+POST /v1/enrollments/{id}/challenge
+Authorization: Bearer <verifier>
+Content-Type: application/json
+
+{"callbackCode": "<code>"}
+```
+
+The issuer stores only a SHA-256 digest of the code and compares it in constant time. The code works only for its own enrollment, and only while that enrollment is `ready`, so a wallet can request a fresh challenge after a recoverable proof failure. A wrong or missing code returns `401 invalid_callback_code`. With the bearer alone, `GET /v1/enrollments/{id}` reports a `ready` enrollment as `{status, operation, expiresAt}` only, so it never reveals details of the signed-in email; the challenge response carries `category`, `categoryMask`, `organization`, and `issuerSchemaId`. In the TypeScript SDK, use `parseSignInCallback(returnUrl)` and `issuer.challenge(enrollment, callbackCode)`.
 
 ## Running
 

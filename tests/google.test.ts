@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
+import { EmailIssuer, IssuerApiError, parseSignInCallback } from "../sdk/client";
 import { testIssuer } from "./support";
 
 const wallet = "http://localhost:4194/email-poc";
@@ -89,7 +90,16 @@ async function start(
       body: body === undefined ? undefined : JSON.stringify(body),
     });
 
-  return { enrollment, auth, cookie, callback, request };
+  return { enrollment, verifier, auth, cookie, callback, request };
+}
+
+/** Reads the redirect the browser got and splits off the callback code. */
+function readyRedirect(response: Response) {
+  const location = new URL(response.headers.get("Location")!);
+  const callbackCode = location.searchParams.get("callbackCode")!;
+  expect(callbackCode).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  location.searchParams.delete("callbackCode");
+  return { location: location.toString(), callbackCode };
 }
 
 test("the issuer uses only identity scopes, protects single-use handoff, and enforces WIP-103 contexts", async () => {
@@ -114,26 +124,23 @@ test("the issuer uses only identity scopes, protects single-use handoff, and enf
     headers: { Cookie: flow.cookie },
     redirect: "manual",
   });
-  expect(success.headers.get("Location")).toBe(
-    `${wallet}?provider=google&status=ready&category=work`,
-  );
+  const ready = readyRedirect(success);
+  expect(ready.location).toBe(`${wallet}?provider=google&status=ready&category=work`);
   const statusBody = (await (await flow.request()).json()) as Record<string, unknown>;
   expect(statusBody.status).toBe("ready");
-  expect(statusBody.category).toBe("work");
-  expect(statusBody.categoryMask).toBe(1);
-  expect(statusBody.issuerSchemaId).toBe(65001);
   expect(statusBody.operation).toBe("enroll");
   expect((await flow.request("", "GET", undefined, "wrong".repeat(12))).status).toBe(401);
 
-  const challenge = (await (await flow.request("/challenge", "POST")).json()) as {
-    challengeId: string;
-    nonce: string;
-    context: string;
-    operation: string;
-    category: string;
-    issuerSchemaId: number;
-    expiresAt: string;
-  };
+  // The SDK reads the code from the return URL and sends it with the bearer.
+  const callback = parseSignInCallback(success.headers.get("Location")!);
+  expect(callback).toEqual({ status: "ready", category: "work", callbackCode: ready.callbackCode });
+  if (callback.status !== "ready") throw new Error("unreachable");
+  const challenge = await new EmailIssuer(app.url).challenge(
+    { id: flow.enrollment.id, verifier: flow.verifier },
+    callback.callbackCode,
+  );
+  expect(challenge.categoryMask).toBe(1);
+  expect(challenge.operation).toBe("enroll");
   expect(challenge.nonce).toMatch(/^0x[0-9a-f]{64}$/);
   expect(challenge.context).toBe(
     "0x" + Buffer.from("email-issuer:enroll:v1").toString("hex").padStart(64, "0"),
@@ -170,6 +177,75 @@ test("the issuer uses only identity scopes, protects single-use handoff, and enf
   expect(((await withoutNewChallenge.json()) as { error: string }).error).toBe(
     "challenge_required",
   );
+});
+
+test("a bearer holder cannot continue an enrollment whose sign-in another browser completed", async () => {
+  // The attacker creates the enrollment with their own subjects and keeps the bearer.
+  // The victim opens the start link, so the victim's browser holds the OAuth cookie, signs in,
+  // and receives the return redirect. The attacker never sees that redirect.
+  const victim = await start();
+  const victimRedirect = await fetch(victim.callback(), {
+    headers: { Cookie: victim.cookie },
+    redirect: "manual",
+  });
+  const victimCode = readyRedirect(victimRedirect).callbackCode;
+
+  // The attacker also completes their own enrollment, so they hold a valid code for it.
+  const own = await start();
+  const ownCode = readyRedirect(
+    await fetch(own.callback(), { headers: { Cookie: own.cookie }, redirect: "manual" }),
+  ).callbackCode;
+
+  // Polling with the bearer alone shows that sign-in finished but nothing about the email.
+  const status = (await (await victim.request()).json()) as Record<string, unknown>;
+  expect(Object.keys(status).sort()).toEqual(["expiresAt", "operation", "status"]);
+  expect(JSON.stringify(status)).not.toMatch(/acme|owner|work/i);
+
+  const issuer = new EmailIssuer(app.url);
+  const attacker = { id: victim.enrollment.id, verifier: victim.verifier };
+  expect((await victim.request("/challenge", "POST")).status).toBe(400);
+  expect((await victim.request("/challenge", "POST", {})).status).toBe(422);
+  for (const guess of ["", randomBytes(32).toString("base64url"), ownCode]) {
+    const error = await issuer.challenge(attacker, guess).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(IssuerApiError);
+    expect((error as IssuerApiError).status).toBe(401);
+    expect((error as IssuerApiError).code).toBe("invalid_callback_code");
+  }
+  const proof = await victim.request("/credential", "POST", { subject: WORK_SUB, proof: "AAAA" });
+  expect(((await proof.json()) as { error: string }).error).toBe("challenge_required");
+
+  // A leaked code is useless without the bearer, and each code works only for its enrollment.
+  const wrongBearer = { id: victim.enrollment.id, verifier: own.verifier };
+  const wrongBearerError = await issuer
+    .challenge(wrongBearer, victimCode)
+    .catch((e: IssuerApiError) => e.code);
+  expect(wrongBearerError).toBe("invalid_verifier");
+  expect((await issuer.challenge(attacker, victimCode)).category).toBe("work");
+  const ownEnrollment = { id: own.enrollment.id, verifier: own.verifier };
+  expect((await issuer.challenge(ownEnrollment, ownCode)).category).toBe("work");
+});
+
+test("failure redirects never carry a callback code, and a code dies with its enrollment", async () => {
+  const flow = await start({ subjects: { work: WORK_SUB } });
+  const mismatch = await fetch(
+    flow.callback({ claims: { email: "student@stanford.example", hd: "stanford.example" } }),
+    { headers: { Cookie: flow.cookie }, redirect: "manual" },
+  );
+  expect(mismatch.headers.get("Location")).not.toContain("callbackCode");
+  const replay = await fetch(flow.callback(), {
+    headers: { Cookie: flow.cookie },
+    redirect: "manual",
+  });
+  expect(replay.headers.get("Location")).not.toContain("callbackCode");
+
+  // A code from a finished sign-in does not reopen a failed enrollment.
+  const other = await start();
+  const code = readyRedirect(
+    await fetch(other.callback(), { headers: { Cookie: other.cookie }, redirect: "manual" }),
+  ).callbackCode;
+  const reused = await flow.request("/challenge", "POST", { callbackCode: code });
+  expect(reused.status).toBe(409);
+  expect(((await reused.json()) as { error: string }).error).toBe("enrollment_not_ready");
 });
 
 const invalidGoogleClaims: Record<string, Record<string, unknown>> = {
@@ -226,10 +302,11 @@ test("auto-routes school emails, handles dual-list preferredCategory, and redire
     }),
     { headers: { Cookie: autoRouted.cookie }, redirect: "manual" },
   );
-  expect(schoolRedirect.headers.get("Location")).toBe(
-    `${mobileReturn}?provider=google&status=ready&category=school`,
-  );
-  const schoolStatus = (await (await autoRouted.request()).json()) as Record<string, unknown>;
+  const school = readyRedirect(schoolRedirect);
+  expect(school.location).toBe(`${mobileReturn}?provider=google&status=ready&category=school`);
+  const schoolStatus = (await (
+    await autoRouted.request("/challenge", "POST", { callbackCode: school.callbackCode })
+  ).json()) as Record<string, unknown>;
   expect(schoolStatus.category).toBe("school");
   expect(schoolStatus.categoryMask).toBe(2);
   expect(schoolStatus.issuerSchemaId).toBe(65002);
@@ -240,10 +317,12 @@ test("auto-routes school emails, handles dual-list preferredCategory, and redire
     dual.callback({ claims: { email: "doc@hospital.example", hd: "hospital.example" } }),
     { headers: { Cookie: dual.cookie }, redirect: "manual" },
   );
-  expect(dualRedirect.headers.get("Location")).toBe(
-    `${wallet}?provider=google&status=ready&category=school`,
-  );
-  expect(((await (await dual.request()).json()) as { categoryMask: number }).categoryMask).toBe(3);
+  const dualReady = readyRedirect(dualRedirect);
+  expect(dualReady.location).toBe(`${wallet}?provider=google&status=ready&category=school`);
+  const dualChallenge = await dual.request("/challenge", "POST", {
+    callbackCode: dualReady.callbackCode,
+  });
+  expect(((await dualChallenge.json()) as { categoryMask: number }).categoryMask).toBe(3);
 
   // Single-category enrollment rejects mismatched category with &category= hint.
   const workOnly = await start({ subjects: { work: WORK_SUB } });
