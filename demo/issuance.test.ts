@@ -7,7 +7,6 @@ import {
   hexField,
   isValidDomain,
   parseFieldElement,
-  unpackEmailClaims,
   type IssuanceRecord,
 } from "../sdk/types";
 import { createGoogleKeyFetcher, verifyIssuance } from "./issuance";
@@ -83,22 +82,11 @@ describe("field, domain, and commitment validation", () => {
     expect(isValidDomain("foo.-bar.edu")).toBe(false);
   });
 
-  test("decodes base64 credentials and unpacks little-endian 31-byte email claims", () => {
+  test("decodes base64 credentials", () => {
     const raw = new TextEncoder().encode('{"issuer_schema_id":65001}');
     const encoded = encodeCredentialBase64(raw);
     expect(Array.from(decodeCredentialBase64(encoded))).toEqual(Array.from(raw));
     expect(() => decodeCredentialBase64("not!base64")).toThrow();
-
-    const sample = "a@b.c";
-    const chunk0 =
-      BigInt(sample.charCodeAt(0)) |
-      (BigInt(sample.charCodeAt(1)) << 8n) |
-      (BigInt(sample.charCodeAt(2)) << 16n) |
-      (BigInt(sample.charCodeAt(3)) << 24n) |
-      (BigInt(sample.charCodeAt(4)) << 32n);
-    expect(unpackEmailClaims([chunk0, 0n, 0n, 0n])).toBe("a@b.c");
-    expect(() => unpackEmailClaims([chunk0, 0n, 0n, 1n << 24n])).toThrow("padding");
-    expect(() => unpackEmailClaims([chunk0, 97n, 0n, 0n])).toThrow("null terminator");
   });
 
   test("decodes ProveKit little-endian public inputs and rejects out-of-range values", () => {

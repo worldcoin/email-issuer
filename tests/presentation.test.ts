@@ -8,6 +8,7 @@ import init, { testInputs } from "../sdk/runtime/email_poc_runtime";
 import {
   circuitRequest,
   encodeCredentialBase64,
+  hexField,
   type Fixture,
   type LiveProofInputs,
   type ProofRequest,
@@ -35,6 +36,7 @@ const liveFixture: LiveProofInputs = {
   email: fixture.email,
   domain: fixture.domain,
   credential: encodeCredentialBase64(new TextEncoder().encode(JSON.stringify(fixture.credential))),
+  emailSalt: fixture.emailSalt,
   issuer: fixture.issuer,
   factor: fixture.factor,
   holder_commitment: String(fixture.credential.sub),
@@ -216,6 +218,36 @@ test(
     const wrongSchema = buildWitness(liveFixture, baseRequest);
     wrongSchema.issuer_schema_id = "65002";
     expect((await proveCircuit("live-email", wrongSchema)).status).not.toBe(0);
+  },
+  60_000,
+);
+
+test(
+  "presentation circuits reject a wrong email salt or a different email",
+  async () => {
+    const request: ProofRequest = {
+      nonce: "123456789",
+      audience: "987654321",
+      now: validNow,
+      domain: fixture.domain,
+      discloseEmail: false,
+    };
+    const wrongSalt = hexField((BigInt(fixture.emailSalt) + 1n).toString());
+    // Same length and domain as the committed email, so only the commitment check can fail.
+    const otherEmail = fixture.email.replace(/^alice/, "alicf");
+    expect(otherEmail).not.toBe(fixture.email);
+    for (const [circuit, data] of [
+      ["email", fixture],
+      ["live-email", liveFixture],
+    ] as const) {
+      expect(
+        (await proveCircuit(circuit, buildWitness({ ...data, emailSalt: wrongSalt }, request)))
+          .status,
+      ).not.toBe(0);
+      expect(
+        (await proveCircuit(circuit, buildWitness({ ...data, email: otherEmail }, request))).status,
+      ).not.toBe(0);
+    }
   },
   60_000,
 );

@@ -47,6 +47,8 @@ async function fixture(
     schoolSubject?: string;
     issuerSchemaId?: number;
     claimOverrides?: [number, number][];
+    commitEmail?: string;
+    commitSalt?: string;
     genesisIssuedAt?: number;
     expiresAt?: number;
     rawPayload?: string;
@@ -94,6 +96,8 @@ async function fixture(
           school_subject: options.schoolSubject,
           issuer_schema_id: options.issuerSchemaId ?? 65001,
           claim_overrides: options.claimOverrides,
+          commit_email: options.commitEmail,
+          commit_salt: options.commitSalt,
           genesis_issued_at: options.genesisIssuedAt,
           expires_at: options.expiresAt,
           verified_at: now,
@@ -111,7 +115,7 @@ async function fixture(
   }
   const parsed = JSON.parse(output) as {
     input: string;
-    issued: { issuer: PublicKeyCoords; issuer_schema_id: number };
+    issued: { issuer: PublicKeyCoords; issuer_schema_id: number; email_salt: string };
     opening: string;
     commitment: string;
   };
@@ -198,6 +202,14 @@ for (const [label, canonicalEmail, claims, opts] of validScenarios) {
       expect(publicData).not.toContain(canonicalEmail);
       expect(publicData).not.toContain(workSubject);
       expect(publicData).not.toContain(schoolSubject);
+      // The email salt stays private in every encoding a proof or record could carry.
+      const salt = BigInt(data.issued.email_salt);
+      const saltHex = salt.toString(16).padStart(64, "0");
+      expect(salt).not.toBe(0n);
+      expect(publicData).not.toContain(saltHex);
+      expect(publicData).not.toContain(saltHex.match(/../g)!.reverse().join(""));
+      expect(publicData).not.toContain(salt.toString());
+      expect(publicData).not.toMatch(/"email_?salt"/i);
 
       await expect(verifyIssuance({ ...record, commitment: "0x01" }, trusted)).rejects.toThrow(
         "public statement",
@@ -268,14 +280,15 @@ for (const scenario of tamperedScenarios) {
   );
 }
 
-// Validly signed credentials whose claims leave the layout: email, verified_at, policy, then zeros.
+// Validly signed credentials whose claims leave the layout:
+// email commitment, verified_at, policy, then zeros.
 const offPolicyClaims: Record<string, [number, number][]> = {
-  "the legacy category bitmask layout": [
-    [5, 2],
-    [6, 1],
+  "the previous layout's verified_at and policy slots": [
+    [4, now],
+    [5, 1],
   ],
   "an extra non-zero claim": [[14, 1]],
-  "a wrong policy": [[5, 2]],
+  "a wrong policy": [[2, 2]],
 };
 
 for (const [label, claimOverrides] of Object.entries(offPolicyClaims)) {
@@ -283,6 +296,22 @@ for (const [label, claimOverrides] of Object.entries(offPolicyClaims)) {
     `the issuance circuit rejects a credential with ${label}`,
     async () => {
       const data = await fixture({}, "owner.demo@acme.example", { claimOverrides });
+      expect((await prove(data.input)).status).not.toBe(0);
+    },
+    90_000,
+  );
+}
+
+const wrongCommitments: Record<string, Parameters<typeof fixture>[2]> = {
+  "a different email": { commitEmail: "other.demo@acme.example" },
+  "a different salt": { commitSalt: `0x${"07".padStart(64, "0")}` },
+};
+
+for (const [label, options] of Object.entries(wrongCommitments)) {
+  test(
+    `the issuance circuit rejects a claims[0] commitment to ${label}`,
+    async () => {
+      const data = await fixture({}, "owner.demo@acme.example", options);
       expect((await prove(data.input)).status).not.toBe(0);
     },
     90_000,

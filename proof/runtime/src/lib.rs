@@ -13,9 +13,7 @@ pub use credential::{
     POLICY_ID,
 };
 pub use eddsa_babyjubjub::EdDSAPrivateKey;
-pub use email::{
-    canonicalize_email, is_consumer_gmail_domain, is_valid_domain, unpack_email_claims,
-};
+pub use email::{canonicalize_email, email_commitment, is_consumer_gmail_domain, is_valid_domain};
 pub use fixture::{empty_tree_inclusion, fixture};
 pub use ownership::{
     context_from_label, convert_ownership_proof, ownership_proof, CONTEXT_ENROLL_LABEL,
@@ -27,7 +25,10 @@ pub use world_id_primitives::FieldElement;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{credential::DS_ISSUANCE_COMMITMENT, presentation::DS_CREDENTIAL_AUTH};
+    use crate::{
+        credential::DS_ISSUANCE_COMMITMENT, email::DS_EMAIL_COMMITMENT,
+        presentation::DS_CREDENTIAL_AUTH,
+    };
     use serde_json::Value;
 
     #[test]
@@ -35,6 +36,10 @@ mod tests {
         assert_eq!(
             DS_ISSUANCE_COMMITMENT.as_field_element(),
             FieldElement::from(0x454d41494c495353554531_u128),
+        );
+        assert_eq!(
+            DS_EMAIL_COMMITMENT.as_field_element(),
+            FieldElement::from(0x454d41494c434f4d4d495431_u128),
         );
         assert_eq!(
             DS_CREDENTIAL_AUTH.as_field_element(),

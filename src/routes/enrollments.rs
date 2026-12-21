@@ -258,6 +258,7 @@ async fn run_issuance_job(
             domain: issued.domain,
             organization: payload.resolved.organization,
             credential: issued.credential,
+            email_salt: issued.email_salt,
             issuer: issued.issuer,
             issuance: summary,
         })

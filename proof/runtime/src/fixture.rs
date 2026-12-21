@@ -39,10 +39,12 @@ pub fn fixture() -> Value {
     let factor = FieldElement::from(123_456_789_u64);
     let leaf_index = 1_u64;
     let now = 1_794_873_600;
+    let email_salt = FieldElement::from(987_654_321_u64);
 
     let credential = build_signed_credential(
         &issuer,
         FIXTURE_EMAIL,
+        email_salt,
         CredentialParams {
             issuer_schema_id: DEFAULT_WORK_SCHEMA,
             subject: Credential::compute_sub(leaf_index, factor),
@@ -73,6 +75,7 @@ pub fn fixture() -> Value {
         "email": FIXTURE_EMAIL,
         "domain": FIXTURE_DOMAIN,
         "issuerSchemaId": DEFAULT_WORK_SCHEMA,
+        "emailSalt": email_salt.to_string(),
         "credential": credential,
         "factor": factor.to_string(),
         "issuer": PublicKeyCoords::from(&issuer.public()),

@@ -1,7 +1,7 @@
 use bignum::{params::BigNumParams, RuntimeBigNum};
 use email_claims::{
     CREDENTIAL_TTL_SECS, DOMAIN_MAX, DS_ISSUANCE_COMMITMENT, EMAIL_MAX, ISSUER_VERSION, POLICY_ID,
-    email_char_class_table, issuance_lower_table, pack_email_claims, prefix_mask,
+    email_char_class_table, email_commitment, issuance_lower_table, prefix_mask,
 };
 use json_parser::{JSON1kbJwt, JSON256b};
 use poseidon2::bn254::permutation;
@@ -50,6 +50,7 @@ fn main(
     work_subject: Field,
     school_subject: Field,
     opening: Field,
+    email_salt: Field,
     signed: SignedFields,
 ) {
     // 1. Validate JWT header and RS256 signature over `base64url(header) || "." || base64url(payload)`.
@@ -255,13 +256,11 @@ fn main(
     assert(!is_googlemail, "consumer gmail domains are not supported");
 
     // 4. Bind the signed World ID credential and its public Poseidon2 commitment.
-    let packed = pack_email_claims(canon);
-    for i in 0..4 {
-        assert(signed.claims[i] == packed[i], "wrong credential email");
-    }
-    assert(signed.claims[4] == verified_at as Field, "wrong verification time");
-    assert(signed.claims[5] == POLICY_ID, "wrong policy");
-    for i in 6..15 {
+    assert(email_salt != 0, "email salt must not be zero");
+    assert(signed.claims[0] == email_commitment(canon, email_salt), "wrong credential email");
+    assert(signed.claims[1] == verified_at as Field, "wrong verification time");
+    assert(signed.claims[2] == POLICY_ID, "wrong policy");
+    for i in 3..15 {
         assert(signed.claims[i] == 0, "unexpected claim");
     }
     assert(issuer_schema_id != 0, "schema must not be zero");

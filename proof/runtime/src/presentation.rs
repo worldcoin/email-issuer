@@ -18,6 +18,8 @@ struct WitnessData {
     factor: FieldElement,
     credential: Value,
     email: String,
+    #[serde(rename = "emailSalt")]
+    email_salt: FieldElement,
     holder_commitment: Option<Value>,
     holder_blinder: Option<Value>,
     leaf_index: Option<Value>,
@@ -94,6 +96,7 @@ pub fn inputs(mut request: Value, data: Value) -> Result<Value, String> {
             "signed": signed,
             "email": email,
             "email_len": data.email.len(),
+            "email_salt": data.email_salt.to_u256().to_string(),
         }));
     }
 
@@ -123,6 +126,7 @@ pub fn inputs(mut request: Value, data: Value) -> Result<Value, String> {
         "signed": signed,
         "email": email,
         "email_len": data.email.len(),
+        "email_salt": data.email_salt.to_u256().to_string(),
     }))
 }
 
@@ -165,6 +169,7 @@ mod tests {
         assert!(fixture_inputs["account"]["sig"]["s"].is_string());
         assert_eq!(fixture_inputs["email_len"], 22);
         assert_eq!(fixture_inputs["issuer_schema_id"], "65001");
+        assert_eq!(fixture_inputs["email_salt"], "987654321");
 
         let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
         let factor = FieldElement::from(99_u64);
@@ -173,6 +178,7 @@ mod tests {
         let issued = issue_credential(
             &issuer,
             "alice@acme.example",
+            FieldElement::from(11_u64),
             CredentialParams {
                 issuer_schema_id: DEFAULT_WORK_SCHEMA,
                 subject,
@@ -182,7 +188,9 @@ mod tests {
             },
         )
         .unwrap();
+        let email_salt = issued.email_salt.clone();
         let mut live = serde_json::to_value(issued).unwrap();
+        live["emailSalt"] = json!(email_salt);
         live["binding"] = json!("world-id");
         live["factor"] = json!(factor.to_string());
         live["holder_commitment"] = json!(format!("0x{:064x}", 123));
@@ -198,6 +206,7 @@ mod tests {
         );
         assert_eq!(live_inputs["leaf_index"], "1");
         assert_eq!(live_inputs["email_len"], 18);
+        assert_eq!(live_inputs["email_salt"], "11");
         assert_eq!(live_inputs["issuer_schema_id"], "65001");
         assert!(live_inputs.get("account").is_none());
     }

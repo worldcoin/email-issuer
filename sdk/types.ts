@@ -83,6 +83,11 @@ export interface IssuedCredentialResult {
   organization?: string;
   /** Standard Base64-encoded UTF-8 JSON bytes of `world_id_primitives::Credential`. */
   credential: string;
+  /**
+   * Salt of the email commitment in `claims[0]` (`0x` + 64 hex digits). Keep it with `email`:
+   * presentations need both, and the credential itself does not contain the email.
+   */
+  emailSalt: string;
   issuer: PublicKeyCoords;
   issuance?: IssuanceSummary;
 }
@@ -101,6 +106,7 @@ export interface Fixture {
   email: string;
   domain: string;
   issuerSchemaId: number;
+  emailSalt: string;
   factor: string;
   credential: Record<string, unknown>;
   issuer: PublicKeyCoords;
@@ -127,8 +133,6 @@ export type ProverWorkerMessage =
   | { error: string };
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-const BYTES_PER_CHUNK = 31;
 
 export function isLiveCredential(value: Fixture | LiveCredential): value is LiveCredential {
   return "binding" in value && value.binding === "world-id";
@@ -150,46 +154,6 @@ export function encodeCredentialBase64(bytes: Uint8Array): string {
     chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 0x8000)));
   }
   return btoa(chunks.join(""));
-}
-
-/** Unpacks Policy v1 canonical email bytes from `claims[0..=3]` (31-byte little-endian chunks). */
-export function unpackEmailClaims(claims: readonly unknown[]): string {
-  if (claims.length < 4) {
-    throw new Error("Expected at least 4 email claim elements.");
-  }
-  const bytes = new Uint8Array(EMAIL_MAX);
-  for (let chunkIndex = 0; chunkIndex < 4; chunkIndex++) {
-    let value = parseFieldElement(claims[chunkIndex], `claims[${chunkIndex}]`);
-    const start = chunkIndex * BYTES_PER_CHUNK;
-    const width = Math.min(BYTES_PER_CHUNK, EMAIL_MAX - start);
-    for (let j = 0; j < width; j++) {
-      bytes[start + j] = Number(value & 0xffn);
-      value >>= 8n;
-    }
-    if (value !== 0n) {
-      throw new Error("Email claim chunk has non-zero high padding bytes.");
-    }
-  }
-  const nullIndex = bytes.indexOf(0);
-  const len = nullIndex === -1 ? EMAIL_MAX : nullIndex;
-  for (let i = len; i < EMAIL_MAX; i++) {
-    if (bytes[i] !== 0) {
-      throw new Error("Email claim contains non-zero byte after null terminator.");
-    }
-  }
-  const emailBytes = bytes.subarray(0, len);
-  const email = utf8Decoder.decode(emailBytes);
-  const atIndex = email.indexOf("@");
-  if (
-    emailBytes.length === 0 ||
-    atIndex <= 0 ||
-    atIndex !== email.lastIndexOf("@") ||
-    !emailBytes.every((b) => b >= 33 && b <= 126 && b !== 43 && b !== 92 && (b < 65 || b > 90)) ||
-    !isValidDomain(email.slice(atIndex + 1))
-  ) {
-    throw new Error("Unpacked email claim is not in Policy v1 canonical form.");
-  }
-  return email;
 }
 
 /** Generates a random non-zero BN254 field element as `0x` + 64 lowercase hex digits. */

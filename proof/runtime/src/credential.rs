@@ -1,4 +1,4 @@
-use crate::email::{pack_canonical_email_bytes, validate_canonical_email};
+use crate::email::{email_commitment, validate_canonical_email};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use eddsa_babyjubjub::{EdDSAPrivateKey, EdDSAPublicKey, EdDSASignature};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,8 @@ pub struct IssuedCredential {
     pub email: String,
     pub domain: String,
     pub issuer_schema_id: u64,
+    /// Salt of the `claims[0]` email commitment as `0x` + 64 hex digits.
+    pub email_salt: String,
     /// Standard Base64-encoded UTF-8 JSON bytes of `world_id_primitives::Credential`.
     pub credential: String,
     pub issuer: PublicKeyCoords,
@@ -128,6 +130,7 @@ pub fn issuance_fields(encoded_credential: &str) -> Result<IssuanceWitnessFields
 pub(crate) fn build_signed_credential(
     issuer: &EdDSAPrivateKey,
     canonical_email: &str,
+    email_salt: FieldElement,
     params: CredentialParams,
     fixed_id: Option<u64>,
 ) -> Result<Credential, String> {
@@ -140,16 +143,20 @@ pub(crate) fn build_signed_credential(
     if let Some(id) = fixed_id {
         credential = credential.id(id);
     }
-    credential.claims[..4].copy_from_slice(&pack_canonical_email_bytes(canonical_email.as_bytes()));
-    credential.claims[4] = FieldElement::from(params.verified_at);
-    credential.claims[5] = FieldElement::from(POLICY_ID);
+    credential.claims[0] = email_commitment(canonical_email, email_salt)?;
+    credential.claims[1] = FieldElement::from(params.verified_at);
+    credential.claims[2] = FieldElement::from(POLICY_ID);
     credential.sign(issuer).map_err(|e| e.to_string())
 }
 
 /// Signs an email credential for a canonical email address and non-zero World ID subject.
+///
+/// `claims[0]` commits to the email with `email_salt`, which must be fresh, uniformly random,
+/// and non-zero; the holder needs both to prove statements about the email.
 pub fn issue_credential(
     issuer: &EdDSAPrivateKey,
     email: &str,
+    email_salt: FieldElement,
     params: CredentialParams,
 ) -> Result<IssuedCredential, String> {
     if params.issuer_schema_id == 0 {
@@ -167,12 +174,13 @@ pub fn issue_credential(
         return Err("Credential expiry is out of bounds".into());
     }
     let domain = validate_canonical_email(email)?;
-    let credential = build_signed_credential(issuer, email, params, None)?;
+    let credential = build_signed_credential(issuer, email, email_salt, params, None)?;
 
     Ok(IssuedCredential {
         email: email.to_owned(),
         domain: domain.to_owned(),
         issuer_schema_id: params.issuer_schema_id,
+        email_salt: email_salt.to_string(),
         credential: encode_credential_base64(&credential)?,
         issuer: PublicKeyCoords::from(&issuer.public()),
     })
@@ -181,7 +189,6 @@ pub fn issue_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::email::unpack_email_claims;
 
     fn sample_params(now: u64) -> CredentialParams {
         CredentialParams {
@@ -197,16 +204,19 @@ mod tests {
     fn credential_commitment_verifies_signature_and_claims_unpack() {
         let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
         let now = 1_700_000_000;
-        let issued = issue_credential(&issuer, "alice@acme.example", sample_params(now)).unwrap();
+        let salt = FieldElement::from(5_u64);
+        let issued =
+            issue_credential(&issuer, "alice@acme.example", salt, sample_params(now)).unwrap();
         let decoded = decode_credential_base64(&issued.credential).unwrap();
         assert_eq!(decoded.issuer_schema_id, DEFAULT_WORK_SCHEMA);
+        assert_eq!(issued.email_salt, format!("0x{:064x}", 5));
         assert_eq!(
-            unpack_email_claims(&decoded.claims).unwrap(),
-            "alice@acme.example"
+            decoded.claims[0],
+            email_commitment("alice@acme.example", FieldElement::from(5_u64)).unwrap()
         );
-        assert_eq!(decoded.claims[4], FieldElement::from(now));
-        assert_eq!(decoded.claims[5], FieldElement::from(POLICY_ID));
-        assert!(decoded.claims[6..].iter().all(|c| *c == FieldElement::ZERO));
+        assert_eq!(decoded.claims[1], FieldElement::from(now));
+        assert_eq!(decoded.claims[2], FieldElement::from(POLICY_ID));
+        assert!(decoded.claims[3..].iter().all(|c| *c == FieldElement::ZERO));
 
         let opening = format!("0x{:064x}", 99);
         let first = issuance_commitment(&issued.credential, &opening).unwrap();
@@ -222,20 +232,31 @@ mod tests {
     fn issue_credential_rejects_invalid_params() {
         let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
         let now = 1_700_000_000;
+        let salt = FieldElement::from(5_u64);
 
         let mut zero_sub = sample_params(now);
         zero_sub.subject = FieldElement::ZERO;
-        assert!(issue_credential(&issuer, "alice@acme.example", zero_sub).is_err());
+        assert!(issue_credential(&issuer, "alice@acme.example", salt, zero_sub).is_err());
 
         let mut zero_schema = sample_params(now);
         zero_schema.issuer_schema_id = 0;
-        assert!(issue_credential(&issuer, "alice@acme.example", zero_schema).is_err());
+        assert!(issue_credential(&issuer, "alice@acme.example", salt, zero_schema).is_err());
+
+        assert!(issue_credential(
+            &issuer,
+            "alice@acme.example",
+            FieldElement::ZERO,
+            sample_params(now)
+        )
+        .is_err());
 
         let mut bad_expiry = sample_params(now);
         bad_expiry.expires_at = now + CREDENTIAL_TTL_SECS + 1;
-        assert!(issue_credential(&issuer, "alice@acme.example", bad_expiry).is_err());
+        assert!(issue_credential(&issuer, "alice@acme.example", salt, bad_expiry).is_err());
 
-        assert!(issue_credential(&issuer, "Alice@acme.example", sample_params(now)).is_err());
-        assert!(issue_credential(&issuer, "alice+tag@acme.example", sample_params(now)).is_err());
+        assert!(issue_credential(&issuer, "Alice@acme.example", salt, sample_params(now)).is_err());
+        assert!(
+            issue_credential(&issuer, "alice+tag@acme.example", salt, sample_params(now)).is_err()
+        );
     }
 }

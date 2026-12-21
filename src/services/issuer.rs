@@ -5,11 +5,13 @@ use crate::{
     requests::{Category, Environment, Operation, Provider},
 };
 use email_poc_runtime::{
-    CredentialParams, EdDSAPrivateKey, IssuedCredential, PublicKeyCoords, issue_credential,
+    CredentialParams, EdDSAPrivateKey, FieldElement, IssuedCredential, PublicKeyCoords,
+    issue_credential,
 };
+use rand::rngs::OsRng;
 use serde::Serialize;
 use std::path::Path;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct Issuer {
     seed: Zeroizing<[u8; 32]>,
@@ -31,6 +33,8 @@ pub struct CompletedCredential {
     pub organization: Option<String>,
     /// Standard Base64-encoded UTF-8 JSON bytes of `world_id_primitives::Credential`.
     pub credential: String,
+    /// Salt of the `claims[0]` email commitment; the wallet keeps it with `email` to prove.
+    pub email_salt: String,
     pub issuer: PublicKeyCoords,
     pub issuance: IssuanceSummary,
 }
@@ -60,10 +64,24 @@ impl Issuer {
         &self.public
     }
 
+    /// Signs a credential whose `claims[0]` commits to `email` with a fresh random salt.
     pub fn issue(&self, email: &str, params: CredentialParams) -> Result<IssuedCredential> {
         let signer = EdDSAPrivateKey::from_bytes(*self.seed);
-        issue_credential(&signer, email, params).map_err(|_| {
+        let mut salt = random_email_salt();
+        let issued = issue_credential(&signer, email, salt, params);
+        salt.zeroize();
+        issued.map_err(|_| {
             Error::unavailable("signing_failed", "The credential could not be signed.")
         })
+    }
+}
+
+/// Samples a uniformly random non-zero BN254 scalar field element.
+fn random_email_salt() -> FieldElement {
+    loop {
+        let salt = FieldElement::random(&mut OsRng);
+        if salt != FieldElement::ZERO {
+            return salt;
+        }
     }
 }

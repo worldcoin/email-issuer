@@ -1,3 +1,4 @@
+use poseidon2::bn254::permutation;
 use world_id_components::{
     credential,
     types::{CredentialInputs, PublicKey},
@@ -11,6 +12,9 @@ pub global CREDENTIAL_TTL_SECS: u64 = 31_536_000;
 
 /// Domain separator for the Poseidon2 t=16 issuance commitment (`b"EMAILISSUE1"`).
 pub global DS_ISSUANCE_COMMITMENT: Field = 0x454d41494c495353554531;
+
+/// Domain separator for the Poseidon2 t=8 salted email commitment in `claims[0]` (`b"EMAILCOMMIT1"`).
+pub global DS_EMAIL_COMMITMENT: Field = 0x454d41494c434f4d4d495431;
 
 pub struct Request {
     pub nonce: Field,
@@ -95,6 +99,12 @@ pub fn pack_email_claims(email: [u8; EMAIL_MAX]) -> [Field; 4] {
     claims
 }
 
+/// Commits to a zero-padded canonical email: `Poseidon2_t8([DS, packed[0..4], salt, 0, 0])[1]`.
+pub fn email_commitment(email: [u8; EMAIL_MAX], salt: Field) -> Field {
+    let packed = pack_email_claims(email);
+    permutation::t8([DS_EMAIL_COMMITMENT, packed[0], packed[1], packed[2], packed[3], salt, 0, 0])[1]
+}
+
 pub fn verify(
     request: Request,
     issuer: PublicKey,
@@ -103,6 +113,7 @@ pub fn verify(
     signed: CredentialInputs,
     email: [u8; EMAIL_MAX],
     email_len: u32,
+    email_salt: Field,
 ) {
     assert(issuer_schema_id != 0, "schema must not be zero");
     let claims = credential::verify(
@@ -117,10 +128,10 @@ pub fn verify(
         signed,
     );
     assert(signed.associated_data_hash == 0, "unexpected associated data");
-    claims[4].assert_max_bit_size::<64>();
-    assert((claims[4] as u64) <= (request.now as u64), "verification time is in the future");
-    assert(claims[5] == POLICY_ID, "wrong policy");
-    for i in 6..15 {
+    claims[1].assert_max_bit_size::<64>();
+    assert((claims[1] as u64) <= (request.now as u64), "verification time is in the future");
+    assert(claims[2] == POLICY_ID, "wrong policy");
+    for i in 3..15 {
         assert(claims[i] == 0, "unexpected claim");
     }
 
@@ -172,8 +183,5 @@ pub fn verify(
     }
     assert(!prev_dot & !prev_dash, "invalid domain end");
 
-    let packed = pack_email_claims(email);
-    for i in 0..4 {
-        assert(claims[i] == packed[i], "wrong email claim");
-    }
+    assert(claims[0] == email_commitment(email, email_salt), "wrong email commitment");
 }

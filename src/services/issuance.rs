@@ -88,6 +88,7 @@ pub struct IssuanceProverInput {
     work_subject: String,
     school_subject: String,
     opening: String,
+    email_salt: String,
     signed: IssuanceWitnessFields,
 }
 
@@ -98,6 +99,7 @@ impl Drop for IssuanceProverInput {
         self.work_subject.zeroize();
         self.school_subject.zeroize();
         self.opening.zeroize();
+        self.email_salt.zeroize();
     }
 }
 
@@ -309,6 +311,7 @@ pub fn inputs(
         work_subject: subjects.field_for(Category::Work).to_string(),
         school_subject: subjects.field_for(Category::School).to_string(),
         opening: opening.to_owned(),
+        email_salt: issued.email_salt.clone(),
         signed,
     })
 }

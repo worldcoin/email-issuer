@@ -1,8 +1,8 @@
-use world_id_primitives::FieldElement;
+use world_id_primitives::{poseidon, DomainSeparator, FieldElement};
 
 pub const EMAIL_MAX_LEN: usize = 96;
 pub const DOMAIN_MAX_LEN: usize = 63;
-pub const EMAIL_CLAIM_CHUNKS: usize = 4;
+const EMAIL_CHUNKS: usize = 4;
 const BYTES_PER_CHUNK: usize = 31;
 
 /// Returns whether `domain` is a consumer Gmail domain excluded by Policy v1.
@@ -80,14 +80,23 @@ pub fn validate_canonical_email(email: &str) -> Result<&str, String> {
     Ok(domain)
 }
 
-/// Packs a canonical email address into 4 BN254 field elements using little-endian 31-byte chunks
-/// (`claims[k] = sum_{j=0..30} email[31*k + j] * 256^j`, zero-padded past `email.len()`).
-pub fn pack_email_claims(email: &str) -> Result<[FieldElement; EMAIL_CLAIM_CHUNKS], String> {
+/// Domain separator for the Poseidon2 t=8 salted email commitment in `claims[0]` (`b"EMAILCOMMIT1"`).
+pub(crate) const DS_EMAIL_COMMITMENT: DomainSeparator<5> = DomainSeparator::new(b"EMAILCOMMIT1");
+
+/// Commits to a canonical email address with a non-zero salt:
+/// `Poseidon2(DS_EMAIL_COMMITMENT, [packed[0], packed[1], packed[2], packed[3], salt])`.
+pub fn email_commitment(email: &str, salt: FieldElement) -> Result<FieldElement, String> {
     validate_canonical_email(email)?;
-    Ok(pack_canonical_email_bytes(email.as_bytes()))
+    if salt == FieldElement::ZERO {
+        return Err("Email salt must not be zero".into());
+    }
+    let [c0, c1, c2, c3] = pack_canonical_email_bytes(email.as_bytes());
+    Ok(poseidon::hash(DS_EMAIL_COMMITMENT, [c0, c1, c2, c3, salt]))
 }
 
-pub(crate) fn pack_canonical_email_bytes(email: &[u8]) -> [FieldElement; EMAIL_CLAIM_CHUNKS] {
+/// Packs canonical email bytes into 4 BN254 field elements using little-endian 31-byte chunks
+/// (`packed[k] = sum_{j=0..30} email[31*k + j] * 256^j`, zero-padded past `email.len()`).
+fn pack_canonical_email_bytes(email: &[u8]) -> [FieldElement; EMAIL_CHUNKS] {
     let mut padded = [0_u8; EMAIL_MAX_LEN];
     padded[..email.len()].copy_from_slice(email);
     std::array::from_fn(|chunk_idx| {
@@ -99,34 +108,6 @@ pub(crate) fn pack_canonical_email_bytes(email: &[u8]) -> [FieldElement; EMAIL_C
         }
         FieldElement::from_be_bytes(&be).expect("31-byte chunk fits in BN254 scalar field")
     })
-}
-
-/// Unpacks 4 little-endian 31-byte email claim elements and validates the canonical email string.
-pub fn unpack_email_claims(claims: &[FieldElement]) -> Result<String, String> {
-    if claims.len() < EMAIL_CLAIM_CHUNKS {
-        return Err("Expected at least 4 email claim elements".into());
-    }
-    let mut bytes = [0_u8; EMAIL_MAX_LEN];
-    for (chunk_idx, claim) in claims[..EMAIL_CLAIM_CHUNKS].iter().enumerate() {
-        let be = claim.to_be_bytes();
-        let start = chunk_idx * BYTES_PER_CHUNK;
-        let width = (EMAIL_MAX_LEN - start).min(BYTES_PER_CHUNK);
-        if be[..32 - width].iter().any(|&b| b != 0) {
-            return Err("Email claim chunk has non-zero high padding bytes".into());
-        }
-        for j in 0..width {
-            bytes[start + j] = be[31 - j];
-        }
-    }
-    let len = bytes.iter().position(|&b| b == 0).unwrap_or(EMAIL_MAX_LEN);
-    if bytes[len..].iter().any(|&b| b != 0) {
-        return Err("Email claim contains non-zero byte after null terminator".into());
-    }
-    let email = std::str::from_utf8(&bytes[..len])
-        .map_err(|_| "Email claim is not valid UTF-8")?
-        .to_owned();
-    validate_canonical_email(&email)?;
-    Ok(email)
 }
 
 #[cfg(test)]
@@ -180,36 +161,34 @@ mod tests {
     }
 
     #[test]
-    fn pack_and_unpack_round_trip_including_max_length() {
-        for sample in [
-            "a@b.c",
-            "alice.smith@research.example",
-            &format!("{}@acme.example", "a".repeat(83)), // exact 96 bytes (fills chunk 3!)
-        ] {
-            let packed = pack_email_claims(sample).unwrap();
-            assert_eq!(unpack_email_claims(&packed).unwrap(), sample);
-        }
-        // Verify little-endian encoding of "a@b.c".
-        let packed = pack_email_claims("a@b.c").unwrap();
+    fn packs_little_endian_chunks_including_max_length() {
+        let packed = pack_canonical_email_bytes(b"a@b.c");
         let expected = u64::from(b'a')
             + (u64::from(b'@') << 8)
             + (u64::from(b'b') << 16)
             + (u64::from(b'.') << 24)
             + (u64::from(b'c') << 32);
         assert_eq!(packed[0], FieldElement::from(expected));
-        assert_eq!(packed[1], FieldElement::ZERO);
-        assert_eq!(packed[2], FieldElement::ZERO);
-        assert_eq!(packed[3], FieldElement::ZERO);
+        assert_eq!(packed[1..], [FieldElement::ZERO; 3]);
+
+        // A 96-byte email fills three bytes of the last chunk.
+        let max = format!("{}@acme.example", "a".repeat(83));
+        let packed = pack_canonical_email_bytes(max.as_bytes());
+        let tail = u64::from(b'p') + (u64::from(b'l') << 8) + (u64::from(b'e') << 16);
+        assert_eq!(packed[3], FieldElement::from(tail));
     }
 
     #[test]
-    fn unpack_rejects_high_padding_and_embedded_null() {
-        let mut packed = pack_email_claims("a@b.c").unwrap();
-        packed[3] = FieldElement::from(1_u64 << 24); // byte index 96 (out of 96-byte bound)
-        assert!(unpack_email_claims(&packed).is_err());
-
-        let mut embedded = pack_email_claims("a@b.c").unwrap();
-        embedded[1] = FieldElement::from(u64::from(b'x'));
-        assert!(unpack_email_claims(&embedded).is_err());
+    fn email_commitment_binds_email_and_salt() {
+        let salt = FieldElement::from(7_u64);
+        let base = email_commitment("alice@acme.example", salt).unwrap();
+        assert_eq!(base, email_commitment("alice@acme.example", salt).unwrap());
+        assert_ne!(base, email_commitment("bob@acme.example", salt).unwrap());
+        assert_ne!(
+            base,
+            email_commitment("alice@acme.example", FieldElement::from(8_u64)).unwrap()
+        );
+        assert!(email_commitment("alice@acme.example", FieldElement::ZERO).is_err());
+        assert!(email_commitment("Alice@acme.example", salt).is_err());
     }
 }

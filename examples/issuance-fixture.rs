@@ -4,7 +4,7 @@ use email_issuer::{
 };
 use email_poc_runtime::{
     CREDENTIAL_TTL_SECS, CredentialParams, DEFAULT_WORK_SCHEMA, EdDSAPrivateKey, FieldElement,
-    credential::encode_credential_base64, decode_credential_base64,
+    credential::encode_credential_base64, decode_credential_base64, email_commitment,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -31,6 +31,12 @@ struct FixtureRequest {
     /// `(index, value)` pairs written into the claims and re-signed, to build off-policy credentials.
     #[serde(default)]
     claim_overrides: Vec<(usize, u64)>,
+    /// Re-commits `claims[0]` to this email (default: `email`) and re-signs.
+    #[serde(default)]
+    commit_email: Option<String>,
+    /// Re-commits `claims[0]` with this salt (default: the issued salt) and re-signs.
+    #[serde(default)]
+    commit_salt: Option<String>,
     modulus: Vec<u8>,
 }
 
@@ -62,9 +68,19 @@ fn main() -> anyhow::Result<()> {
             verified_at: request.verified_at,
         },
     )?;
-    if !request.claim_overrides.is_empty() {
+    let recommit = request.commit_email.is_some() || request.commit_salt.is_some();
+    if recommit || !request.claim_overrides.is_empty() {
         let mut credential =
             decode_credential_base64(&issued.credential).map_err(anyhow::Error::msg)?;
+        if recommit {
+            let email = request.commit_email.as_deref().unwrap_or(&request.email);
+            let salt = request
+                .commit_salt
+                .as_deref()
+                .unwrap_or(&issued.email_salt)
+                .parse::<FieldElement>()?;
+            credential.claims[0] = email_commitment(email, salt).map_err(anyhow::Error::msg)?;
+        }
         for (index, value) in request.claim_overrides {
             credential.claims[index] = FieldElement::from(value);
         }

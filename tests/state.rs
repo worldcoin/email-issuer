@@ -16,7 +16,7 @@ use email_issuer::{
 };
 use email_poc_runtime::{
     CREDENTIAL_TTL_SECS, CredentialParams, DEFAULT_SCHOOL_SCHEMA, DEFAULT_WORK_SCHEMA, POLICY_ID,
-    decode_credential_base64, is_valid_domain, unpack_email_claims,
+    decode_credential_base64, email_commitment, is_valid_domain,
 };
 use std::{path::PathBuf, thread, time::Duration};
 use zeroize::Zeroizing;
@@ -803,7 +803,7 @@ fn google_email_policy_applies_policy_v1_and_rejects_consumer_gmail() {
 }
 
 #[test]
-fn issuer_keeps_its_key_and_emits_base64_json_credential_with_packed_claims() {
+fn issuer_keeps_its_key_and_emits_base64_json_credential_with_salted_email_commitment() {
     let directory = tempfile::tempdir().unwrap();
     let issuer = Issuer::load_or_create(None, directory.path(), false).unwrap();
     let key = issuer.public_key().clone();
@@ -834,23 +834,52 @@ fn issuer_keeps_its_key_and_emits_base64_json_credential_with_packed_claims() {
     assert_eq!(decoded.sub.to_string(), subject_hex);
     assert_eq!(decoded.issuer_schema_id, DEFAULT_WORK_SCHEMA);
     assert_eq!(decoded.expires_at - decoded.genesis_issued_at, 31_536_000);
+    use email_poc_runtime::FieldElement;
+
+    // claims[0] is the commitment recomputed from the result's `email` and `email_salt` alone.
+    assert!(issued.email_salt.starts_with("0x") && issued.email_salt.len() == 66);
+    let salt: FieldElement = issued.email_salt.parse().unwrap();
+    assert_ne!(salt, FieldElement::ZERO);
     assert_eq!(
-        unpack_email_claims(&decoded.claims).unwrap(),
-        "owner.demo@acme.example"
+        decoded.claims[0],
+        email_commitment(&issued.email, salt).unwrap()
     );
-    assert_eq!(
-        decoded.claims[4],
-        email_poc_runtime::FieldElement::from(now)
-    );
-    assert_eq!(
-        decoded.claims[5],
-        email_poc_runtime::FieldElement::from(POLICY_ID)
-    );
+    assert_eq!(decoded.claims[1], FieldElement::from(now));
+    assert_eq!(decoded.claims[2], FieldElement::from(POLICY_ID));
     assert!(
-        decoded.claims[6..]
+        decoded.claims[3..]
             .iter()
-            .all(|claim| *claim == email_poc_runtime::FieldElement::ZERO)
+            .all(|claim| *claim == FieldElement::ZERO)
     );
+
+    // No claim carries plaintext email bytes in either byte order.
+    let email = issued.email.as_bytes();
+    for claim in &decoded.claims {
+        let be = claim.to_be_bytes();
+        let mut le = be;
+        le.reverse();
+        for window in email.windows(4) {
+            assert!(!be.windows(4).any(|w| w == window));
+            assert!(!le.windows(4).any(|w| w == window));
+        }
+    }
+
+    // Every issuance draws a fresh salt, so the same email commits differently.
+    let again = reopened
+        .issue(
+            "owner.demo@acme.example",
+            CredentialParams {
+                issuer_schema_id: DEFAULT_WORK_SCHEMA,
+                subject: subject.as_field(),
+                genesis_issued_at: now,
+                expires_at: now + CREDENTIAL_TTL_SECS,
+                verified_at: now,
+            },
+        )
+        .unwrap();
+    assert_ne!(again.email_salt, issued.email_salt);
+    let again = decode_credential_base64(&again.credential).unwrap();
+    assert_ne!(again.claims[0], decoded.claims[0]);
 
     // The schema id alone carries the category; School ID uses the same claim layout.
     let school = reopened
@@ -865,9 +894,14 @@ fn issuer_keeps_its_key_and_emits_base64_json_credential_with_packed_claims() {
             },
         )
         .unwrap();
-    let school = decode_credential_base64(&school.credential).unwrap();
-    assert_eq!(school.issuer_schema_id, DEFAULT_SCHOOL_SCHEMA);
-    assert_eq!(school.claims[4..], decoded.claims[4..]);
+    let school_salt: FieldElement = school.email_salt.parse().unwrap();
+    let school_credential = decode_credential_base64(&school.credential).unwrap();
+    assert_eq!(school_credential.issuer_schema_id, DEFAULT_SCHOOL_SCHEMA);
+    assert_eq!(
+        school_credential.claims[0],
+        email_commitment(&school.email, school_salt).unwrap()
+    );
+    assert_eq!(school_credential.claims[1..], decoded.claims[1..]);
     assert_eq!(&issued.issuer, &key);
 
     #[cfg(unix)]
