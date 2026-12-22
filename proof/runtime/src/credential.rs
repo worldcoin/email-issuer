@@ -1,23 +1,14 @@
-use crate::email::{pack_canonical_email_bytes, validate_canonical_email};
+use crate::email::{email_commitment, validate_canonical_email};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use eddsa_babyjubjub::{EdDSAPrivateKey, EdDSAPublicKey, EdDSASignature};
 use serde::{Deserialize, Serialize};
-use world_id_primitives::{poseidon, Credential, DomainSeparator, FieldElement};
+use world_id_primitives::{Credential, CredentialVersion, FieldElement};
 
 pub const DEFAULT_WORK_SCHEMA: u64 = 65_001;
 pub const DEFAULT_SCHOOL_SCHEMA: u64 = 65_002;
 pub const ISSUER_VERSION: u8 = 1;
 pub const POLICY_ID: u64 = 1;
 pub const CREDENTIAL_TTL_SECS: u64 = 31_536_000;
-
-pub const CATEGORY_WORK: u8 = 1;
-pub const CATEGORY_SCHOOL: u8 = 2;
-pub const CATEGORY_BOTH: u8 = 3;
-
-pub const ISSUANCE_NONCE_DOMAIN: &[u8] = b"world-id/email-issue/v2";
-
-/// Domain separator for the Poseidon2 t=16 credential commitment (`b"EMAILISSUE1"`).
-pub(crate) const DS_ISSUANCE_COMMITMENT: DomainSeparator<15> = DomainSeparator::new(b"EMAILISSUE1");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicKeyCoords {
@@ -56,28 +47,6 @@ pub struct CredentialParams {
     pub genesis_issued_at: u64,
     pub expires_at: u64,
     pub verified_at: u64,
-    pub category_mask: u8,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct IssuedCredential {
-    pub email: String,
-    pub domain: String,
-    pub issuer_schema_id: u64,
-    pub category_mask: u8,
-    /// Standard Base64-encoded UTF-8 JSON bytes of `world_id_primitives::Credential`.
-    pub credential: String,
-    pub issuer: PublicKeyCoords,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct IssuanceWitnessFields {
-    pub subject: String,
-    pub id: String,
-    pub genesis: String,
-    pub expiry: String,
-    pub claims: Vec<String>,
-    pub signature: SignatureCoords,
 }
 
 /// Encodes a signed World ID `Credential` using the standard World ID 4.0 issuer wire format
@@ -95,45 +64,9 @@ pub fn decode_credential_base64(encoded: &str) -> Result<Credential, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid credential JSON: {e}"))
 }
 
-/// Computes the salted Poseidon2 commitment over a base64-encoded signed credential's canonical hash and issuer key.
-pub fn issuance_commitment(encoded_credential: &str, opening: &str) -> Result<String, String> {
-    let credential = decode_credential_base64(encoded_credential)?;
-    let opening: FieldElement = opening.parse().map_err(|e| format!("{e}"))?;
-    if !credential
-        .verify_signature(&credential.issuer)
-        .map_err(|e| e.to_string())?
-    {
-        return Err("Invalid credential signature".into());
-    }
-    let cred_hash = credential.hash().map_err(|e| e.to_string())?;
-    let mut rate = [FieldElement::ZERO; 15];
-    rate[0] = opening;
-    rate[1] = cred_hash;
-    rate[2] = credential.issuer.pk.x.into();
-    rate[3] = credential.issuer.pk.y.into();
-    Ok(poseidon::hash(DS_ISSUANCE_COMMITMENT, rate).to_string())
-}
-
-/// Extracts the credential witness fields expected by the Noir issuance circuit.
-pub fn issuance_fields(encoded_credential: &str) -> Result<IssuanceWitnessFields, String> {
-    let credential = decode_credential_base64(encoded_credential)?;
-    let signature = credential
-        .signature
-        .as_ref()
-        .ok_or("Missing credential signature")?;
-    Ok(IssuanceWitnessFields {
-        subject: credential.sub.to_string(),
-        id: credential.id.to_string(),
-        genesis: credential.genesis_issued_at.to_string(),
-        expiry: credential.expires_at.to_string(),
-        claims: credential.claims.iter().map(ToString::to_string).collect(),
-        signature: SignatureCoords::from(signature),
-    })
-}
-
 pub(crate) fn build_signed_credential(
     issuer: &EdDSAPrivateKey,
-    canonical_email: &str,
+    commitment: FieldElement,
     params: CredentialParams,
     fixed_id: Option<u64>,
 ) -> Result<Credential, String> {
@@ -146,27 +79,29 @@ pub(crate) fn build_signed_credential(
     if let Some(id) = fixed_id {
         credential = credential.id(id);
     }
-    credential.claims[..4].copy_from_slice(&pack_canonical_email_bytes(canonical_email.as_bytes()));
-    credential.claims[4] = FieldElement::from(params.verified_at);
-    credential.claims[5] = FieldElement::from(u64::from(params.category_mask));
-    credential.claims[6] = FieldElement::from(POLICY_ID);
+    credential.claims[0] = commitment;
+    credential.claims[1] = FieldElement::from(params.verified_at);
+    credential.claims[2] = FieldElement::from(POLICY_ID);
     credential.sign(issuer).map_err(|e| e.to_string())
 }
 
-/// Signs an email credential for a canonical email address and non-zero World ID subject.
+/// Signs an email credential whose `claims[0]` is the salted email commitment `commitment`.
+///
+/// The issuer never sees the email or the salt. The evidence proof binds `commitment` to the
+/// signed Google account. Returns the standard Base64 UTF-8 JSON credential encoding.
 pub fn issue_credential(
     issuer: &EdDSAPrivateKey,
-    email: &str,
+    commitment: FieldElement,
     params: CredentialParams,
-) -> Result<IssuedCredential, String> {
+) -> Result<String, String> {
     if params.issuer_schema_id == 0 {
         return Err("Schema ID must not be zero".into());
     }
     if params.subject == FieldElement::ZERO {
         return Err("Subject must not be zero".into());
     }
-    if !(CATEGORY_WORK..=CATEGORY_BOTH).contains(&params.category_mask) {
-        return Err("Category bitmask must be 1, 2, or 3".into());
+    if commitment == FieldElement::ZERO {
+        return Err("Email commitment must not be zero".into());
     }
     if params.genesis_issued_at == 0 || params.genesis_issued_at > params.verified_at {
         return Err("Invalid genesis issuance timestamp".into());
@@ -176,23 +111,67 @@ pub fn issue_credential(
     {
         return Err("Credential expiry is out of bounds".into());
     }
-    let domain = validate_canonical_email(email)?;
-    let credential = build_signed_credential(issuer, email, params, None)?;
+    encode_credential_base64(&build_signed_credential(issuer, commitment, params, None)?)
+}
 
-    Ok(IssuedCredential {
-        email: email.to_owned(),
-        domain: domain.to_owned(),
-        issuer_schema_id: params.issuer_schema_id,
-        category_mask: params.category_mask,
-        credential: encode_credential_base64(&credential)?,
-        issuer: PublicKeyCoords::from(&issuer.public()),
-    })
+/// What the holder expects in a credential returned for its own evidence.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpectedCredential {
+    pub credential: String,
+    pub issuer: PublicKeyCoords,
+    pub issuer_schema_id: u64,
+    pub subject: FieldElement,
+    pub email: String,
+    pub email_salt: FieldElement,
+    pub verified_at: u64,
+}
+
+/// Checks a returned credential against the opening the holder keeps: the issuer key and
+/// signature, version, schema, subject, times, and the Policy v1 claim layout with
+/// `claims[0] = email_commitment(email, email_salt)`.
+pub fn check_credential(expected: &ExpectedCredential) -> Result<Credential, String> {
+    let credential = decode_credential_base64(&expected.credential)?;
+    if PublicKeyCoords::from(&credential.issuer) != expected.issuer {
+        return Err("The credential has another issuer key".into());
+    }
+    if !credential
+        .verify_signature(&credential.issuer)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Invalid credential signature".into());
+    }
+    let commitment = email_commitment(&expected.email, expected.email_salt)?;
+    let layout_ok = credential.claims.len() == Credential::MAX_CLAIMS
+        && credential.claims[0] == commitment
+        && credential.claims[1] == FieldElement::from(expected.verified_at)
+        && credential.claims[2] == FieldElement::from(POLICY_ID)
+        && credential.claims[3..]
+            .iter()
+            .all(|c| *c == FieldElement::ZERO);
+    if credential.issuer_schema_id != expected.issuer_schema_id
+        || credential.sub != expected.subject
+        || !matches!(credential.version, CredentialVersion::V1)
+        || credential.issuer_version != ISSUER_VERSION
+        || credential.associated_data_commitment != FieldElement::ZERO
+        || !layout_ok
+    {
+        return Err("The credential does not match the request".into());
+    }
+    if credential.genesis_issued_at == 0
+        || credential.genesis_issued_at > expected.verified_at
+        || credential.expires_at <= expected.verified_at
+        || credential.expires_at - expected.verified_at > CREDENTIAL_TTL_SECS
+    {
+        return Err("The credential times are out of bounds".into());
+    }
+    validate_canonical_email(&expected.email)?;
+    Ok(credential)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::email::unpack_email_claims;
 
     fn sample_params(now: u64) -> CredentialParams {
         CredentialParams {
@@ -201,61 +180,65 @@ mod tests {
             genesis_issued_at: now,
             expires_at: now + CREDENTIAL_TTL_SECS,
             verified_at: now,
-            category_mask: CATEGORY_WORK,
+        }
+    }
+
+    fn sign(salt: u64, params: CredentialParams) -> Result<String, String> {
+        let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
+        let commitment = email_commitment("alice@acme.example", FieldElement::from(salt))?;
+        issue_credential(&issuer, commitment, params)
+    }
+
+    fn expected(credential: String, now: u64) -> ExpectedCredential {
+        ExpectedCredential {
+            credential,
+            issuer: PublicKeyCoords::from(&EdDSAPrivateKey::from_bytes([7; 32]).public()),
+            issuer_schema_id: DEFAULT_WORK_SCHEMA,
+            subject: FieldElement::from(42_u64),
+            email: "alice@acme.example".into(),
+            email_salt: FieldElement::from(5_u64),
+            verified_at: now,
         }
     }
 
     #[test]
-    fn credential_commitment_verifies_signature_and_claims_unpack() {
-        let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
+    fn holder_accepts_its_credential_and_rejects_a_wrong_opening() {
         let now = 1_700_000_000;
-        let issued = issue_credential(&issuer, "alice@acme.example", sample_params(now)).unwrap();
-        let decoded = decode_credential_base64(&issued.credential).unwrap();
-        assert_eq!(decoded.issuer_schema_id, DEFAULT_WORK_SCHEMA);
-        assert_eq!(
-            unpack_email_claims(&decoded.claims).unwrap(),
-            "alice@acme.example"
-        );
-        assert_eq!(decoded.claims[4], FieldElement::from(now));
-        assert_eq!(
-            decoded.claims[5],
-            FieldElement::from(u64::from(CATEGORY_WORK))
-        );
-        assert_eq!(decoded.claims[6], FieldElement::from(POLICY_ID));
-        assert!(decoded.claims[7..].iter().all(|c| *c == FieldElement::ZERO));
+        let credential = sign(5, sample_params(now)).unwrap();
+        let decoded = check_credential(&expected(credential.clone(), now)).unwrap();
+        assert_eq!(decoded.claims[1], FieldElement::from(now));
+        assert_eq!(decoded.claims[2], FieldElement::from(POLICY_ID));
 
-        let opening = format!("0x{:064x}", 99);
-        let first = issuance_commitment(&issued.credential, &opening).unwrap();
-        let second = issuance_commitment(&issued.credential, &opening).unwrap();
-        assert_eq!(first, second);
-
-        let different =
-            issuance_commitment(&issued.credential, &format!("0x{:064x}", 100)).unwrap();
-        assert_ne!(first, different);
+        let mut wrong_salt = expected(credential.clone(), now);
+        wrong_salt.email_salt = FieldElement::from(6_u64);
+        assert!(check_credential(&wrong_salt).is_err());
+        let mut wrong_email = expected(credential.clone(), now);
+        wrong_email.email = "bob@acme.example".into();
+        assert!(check_credential(&wrong_email).is_err());
+        let mut wrong_schema = expected(credential.clone(), now);
+        wrong_schema.issuer_schema_id = DEFAULT_SCHOOL_SCHEMA;
+        assert!(check_credential(&wrong_schema).is_err());
+        let mut wrong_issuer = expected(credential, now);
+        wrong_issuer.issuer = PublicKeyCoords::from(&EdDSAPrivateKey::from_bytes([8; 32]).public());
+        assert!(check_credential(&wrong_issuer).is_err());
     }
 
     #[test]
     fn issue_credential_rejects_invalid_params() {
-        let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
         let now = 1_700_000_000;
-
         let mut zero_sub = sample_params(now);
         zero_sub.subject = FieldElement::ZERO;
-        assert!(issue_credential(&issuer, "alice@acme.example", zero_sub).is_err());
+        assert!(sign(5, zero_sub).is_err());
 
         let mut zero_schema = sample_params(now);
         zero_schema.issuer_schema_id = 0;
-        assert!(issue_credential(&issuer, "alice@acme.example", zero_schema).is_err());
+        assert!(sign(5, zero_schema).is_err());
 
-        let mut bad_mask = sample_params(now);
-        bad_mask.category_mask = 4;
-        assert!(issue_credential(&issuer, "alice@acme.example", bad_mask).is_err());
+        let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
+        assert!(issue_credential(&issuer, FieldElement::ZERO, sample_params(now)).is_err());
 
         let mut bad_expiry = sample_params(now);
         bad_expiry.expires_at = now + CREDENTIAL_TTL_SECS + 1;
-        assert!(issue_credential(&issuer, "alice@acme.example", bad_expiry).is_err());
-
-        assert!(issue_credential(&issuer, "Alice@acme.example", sample_params(now)).is_err());
-        assert!(issue_credential(&issuer, "alice+tag@acme.example", sample_params(now)).is_err());
+        assert!(sign(5, bad_expiry).is_err());
     }
 }

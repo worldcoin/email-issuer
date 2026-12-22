@@ -3,25 +3,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use world_id_primitives::FieldElement;
 
-pub const CONTEXT_ENROLL_LABEL: &[u8] = b"email-issuer:enroll:v1";
-pub const CONTEXT_RENEW_LABEL: &[u8] = b"email-issuer:renew:v1";
-pub const CONTEXT_REISSUE_LABEL: &[u8] = b"email-issuer:reissue:v1";
-
-/// Encodes a short WIP-103 §3.4 domain-separation label (1..=31 bytes) as a big-endian `FieldElement`.
-pub fn context_from_label(label: &[u8]) -> Result<FieldElement, String> {
-    if label.is_empty() || label.len() > 31 {
-        return Err("WIP-103 context label must be 1..=31 bytes".into());
-    }
-    let mut be = [0_u8; 32];
-    be[32 - label.len()..].copy_from_slice(label);
-    let value =
-        FieldElement::from_be_bytes(&be).expect("<=31-byte label fits in BN254 scalar field");
-    if value == FieldElement::ZERO {
-        return Err("WIP-103 context must not be zero".into());
-    }
-    Ok(value)
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WhirR1csProofJson {
     pub narg_string: String,
@@ -84,6 +65,160 @@ pub fn convert_ownership_proof(
             },
         },
     })
+}
+
+/// A local WIP-103 test authenticator account: one key in an otherwise empty registry tree.
+///
+/// Wallets build this witness from their real registry inclusion proof; this helper exists so the
+/// end-to-end tests and the local demo produce a real ownership proof without a live registry.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestAccount {
+    pub holder_seed: [u8; 32],
+    pub leaf_index: u64,
+    /// Credential blinding factor for one schema; `sub = H(leaf_index, factor)`.
+    pub factor: FieldElement,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnershipWitnessRequest {
+    pub account: TestAccount,
+    pub nonce: FieldElement,
+    pub context: FieldElement,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipWitness {
+    pub prover_toml: String,
+    pub root: FieldElement,
+    pub subject: FieldElement,
+}
+
+/// Signs the WIP-103 message and builds the `ownership-proof` circuit witness.
+pub fn ownership_witness(request: OwnershipWitnessRequest) -> Result<OwnershipWitness, String> {
+    use crate::{credential::PublicKeyCoords, fixture::empty_tree_inclusion};
+    use world_id_primitives::{
+        poseidon::{self, ds},
+        AuthenticatorPublicKeySet, Credential, MAX_AUTHENTICATOR_KEYS,
+    };
+
+    if request.nonce == FieldElement::ZERO || request.context == FieldElement::ZERO {
+        return Err("Nonce and context must not be zero".into());
+    }
+    let account = &request.account;
+    if account.leaf_index == 0 {
+        return Err("Leaf index must not be zero".into());
+    }
+    let holder = eddsa_babyjubjub::EdDSAPrivateKey::from_bytes(account.holder_seed);
+    let key_set =
+        AuthenticatorPublicKeySet::new(vec![holder.public()]).map_err(|e| e.to_string())?;
+    let (root, siblings) = empty_tree_inclusion(&key_set, account.leaf_index);
+    let subject = Credential::compute_sub(account.leaf_index, account.factor);
+    let message = poseidon::hash(
+        ds::OWNERSHIP_PROOF,
+        [subject, request.nonce, request.context],
+    );
+    let signature = holder.sign(*message);
+
+    #[derive(Serialize)]
+    struct Signature {
+        s: String,
+        r: [String; 2],
+    }
+    #[derive(Serialize)]
+    struct Account {
+        user_pk: Vec<PublicKeyCoords>,
+        pk_index: String,
+        sig: Signature,
+        leaf_index: String,
+        siblings: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct Inputs {
+        account: Account,
+        commitment_blinder: String,
+    }
+    #[derive(Serialize)]
+    struct Witness {
+        merkle_root: String,
+        nonce: String,
+        expected_commitment: String,
+        context: String,
+        inputs: Inputs,
+    }
+    let user_pk = (0..MAX_AUTHENTICATOR_KEYS)
+        .map(|index| {
+            key_set.get(index).map_or_else(
+                || PublicKeyCoords {
+                    x: "0".to_owned(),
+                    y: "1".to_owned(),
+                },
+                PublicKeyCoords::from,
+            )
+        })
+        .collect();
+    let witness = Witness {
+        merkle_root: root.to_string(),
+        nonce: request.nonce.to_string(),
+        expected_commitment: subject.to_string(),
+        context: request.context.to_string(),
+        inputs: Inputs {
+            account: Account {
+                user_pk,
+                pk_index: "0".into(),
+                sig: Signature {
+                    s: signature.s.to_string(),
+                    r: [signature.r.x.to_string(), signature.r.y.to_string()],
+                },
+                leaf_index: account.leaf_index.to_string(),
+                siblings: siblings.iter().map(ToString::to_string).collect(),
+            },
+            commitment_blinder: account.factor.to_string(),
+        },
+    };
+    Ok(OwnershipWitness {
+        prover_toml: toml::to_string(&witness).map_err(|e| e.to_string())?,
+        root,
+        subject,
+    })
+}
+
+/// Encodes a `provekit-cli` ownership proof as the WalletKit wire format:
+/// standard Base64 of CBOR `{proof: {narg_string, hints}, merkle_root}`.
+pub fn encode_ownership_proof(
+    proof: &ProveKitProofJson,
+    root: FieldElement,
+) -> Result<String, String> {
+    use ciborium::value::Value as Cbor;
+    let bytes = |text: &str| {
+        STANDARD
+            .decode(text)
+            .map_err(|e| format!("Invalid proof: {e}"))
+    };
+    let value = Cbor::Map(vec![
+        (
+            Cbor::Text("proof".into()),
+            Cbor::Map(vec![
+                (
+                    Cbor::Text("narg_string".into()),
+                    Cbor::Bytes(bytes(&proof.whir_r1cs_proof.narg_string)?),
+                ),
+                (
+                    Cbor::Text("hints".into()),
+                    Cbor::Bytes(bytes(&proof.whir_r1cs_proof.hints)?),
+                ),
+            ]),
+        ),
+        (
+            Cbor::Text("merkle_root".into()),
+            Cbor::serialized(&root).map_err(|e| e.to_string())?,
+        ),
+    ]);
+    let mut out = Vec::new();
+    ciborium::into_writer(&value, &mut out).map_err(|e| e.to_string())?;
+    Ok(STANDARD.encode(out))
 }
 
 #[derive(Deserialize)]

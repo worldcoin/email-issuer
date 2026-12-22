@@ -1,176 +1,249 @@
-use super::sessions::random_token;
-use crate::{
-    Config,
-    error::{Error, Result},
-    requests::is_lowercase_hex,
+//! One regional table per issuer deployment. TTL is cleanup, never authorization.
+use super::{
+    challenges::{Challenges, PendingChallenge},
+    evidence::{CLOCK_SKEW_SECS, MAX_EVIDENCE_AGE_SECS},
+    now, random_token,
+    reservations::{ActiveRecord, EVIDENCE_ALREADY_USED, Reservation, Reservations},
 };
-use aws_sdk_s3::{error::SdkError, operation::get_object::GetObjectError, primitives::ByteStream};
-use std::{fs, path::PathBuf};
+use crate::error::{Error, Result};
+use aws_sdk_dynamodb::{
+    Client,
+    operation::transact_write_items::TransactWriteItemsError,
+    types::{AttributeValue as Av, Put, ReturnValue, TransactWriteItem},
+};
+use std::sync::{Mutex, PoisonError};
 
-pub(crate) const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const UNAVAILABLE: Error =
+    Error::unavailable("storage_unavailable", "Issuer state is unavailable.");
+const GONE: Error = Error::gone(
+    "challenge_not_found",
+    "The challenge is unknown, used, or expired. Request a new one.",
+);
+const CONFLICT: Error = Error::conflict(
+    "reservation_changed",
+    "Another issuance changed this reservation. Sign in again.",
+    true,
+);
 
-const SAVE_ERROR: Error =
-    Error::unavailable("storage_error", "The issuance record could not be saved.");
-const READ_ERROR: Error =
-    Error::unavailable("storage_error", "The issuance record could not be read.");
-const NOT_FOUND_ERROR: Error =
-    Error::not_found("issuance_not_found", "The issuance record was not found.");
-
-pub enum IssuanceStore {
-    Local {
-        directory: PathBuf,
-    },
-    S3 {
-        client: aws_sdk_s3::Client,
-        bucket: String,
-        prefix: String,
-    },
+pub enum Storage {
+    Local(Mutex<(Challenges, Reservations)>),
+    Dynamo { client: Client, table: String },
 }
 
-impl IssuanceStore {
-    pub async fn from_config(config: &Config) -> anyhow::Result<Self> {
-        if let Some(bucket) = &config.issuance_s3_bucket {
-            let aws_cfg = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-            let s3_config = aws_sdk_s3::config::Builder::from(&aws_cfg)
-                .force_path_style(config.issuance_s3_path_style)
-                .build();
-            tracing::info!(
-                bucket = %bucket,
-                prefix = %config.issuance_s3_prefix,
-                "Using S3 issuance proof store"
-            );
-            return Ok(Self::S3 {
-                client: aws_sdk_s3::Client::from_conf(s3_config),
-                bucket: bucket.clone(),
-                prefix: config.issuance_s3_prefix.clone(),
-            });
-        }
+fn number(value: u64) -> Av {
+    Av::N(value.to_string())
+}
 
-        let directory = config.private_dir.join("issuances");
-        fs::create_dir_all(&directory)?;
-        tracing::warn!(
-            directory = %directory.display(),
-            "ISSUANCE_S3_BUCKET is unset; storing public issuance proofs on local disk"
-        );
-        Ok(Self::Local { directory })
+impl Storage {
+    pub async fn open(table: Option<&str>) -> anyhow::Result<Self> {
+        let Some(table) = table else {
+            tracing::warn!("Loopback demo: issuance state is in memory only");
+            return Ok(Self::Local(Mutex::default()));
+        };
+        let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let store = Self::Dynamo {
+            client: Client::new(&sdk),
+            table: table.to_owned(),
+        };
+        store.ready().await?;
+        Ok(store)
     }
 
-    pub async fn put(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        validate_record_id(id)?;
-        match self {
-            Self::Local { directory } => {
-                let staging = directory.join(format!(".{id}.{}.tmp", random_token()));
-                let destination = directory.join(format!("{id}.json"));
-                tokio::fs::write(&staging, bytes)
-                    .await
-                    .map_err(|_| SAVE_ERROR)?;
-                if tokio::fs::rename(&staging, &destination).await.is_err() {
-                    let _ = tokio::fs::remove_file(&staging).await;
-                    return Err(SAVE_ERROR);
-                }
-                Ok(())
-            }
-            Self::S3 {
-                client,
-                bucket,
-                prefix,
-            } => {
-                client
-                    .put_object()
-                    .bucket(bucket)
-                    .key(s3_key(prefix, id))
-                    .content_type("application/json")
-                    .cache_control(IMMUTABLE_CACHE_CONTROL)
-                    .body(ByteStream::from(bytes.to_vec()))
-                    .send()
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(reason = %err, "Failed to upload issuance record to S3");
-                        SAVE_ERROR
-                    })?;
-                Ok(())
-            }
-        }
-    }
-
-    pub async fn get(&self, id: &str) -> Result<Vec<u8>> {
-        validate_record_id(id)?;
-        match self {
-            Self::Local { directory } => tokio::fs::read(directory.join(format!("{id}.json")))
-                .await
-                .map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        NOT_FOUND_ERROR
-                    } else {
-                        READ_ERROR
-                    }
-                }),
-            Self::S3 {
-                client,
-                bucket,
-                prefix,
-            } => {
-                let output = client
-                    .get_object()
-                    .bucket(bucket)
-                    .key(s3_key(prefix, id))
-                    .send()
-                    .await
-                    .map_err(|err| {
-                        if is_s3_not_found(&err) {
-                            NOT_FOUND_ERROR
-                        } else {
-                            tracing::error!(
-                                reason = %err,
-                                "Failed to fetch issuance record from S3"
-                            );
-                            READ_ERROR
-                        }
-                    })?;
-                output
-                    .body
-                    .collect()
-                    .await
-                    .map(|data| data.into_bytes().to_vec())
-                    .map_err(|_| READ_ERROR)
-            }
-        }
-    }
-
-    pub async fn check_ready(&self) -> std::result::Result<(), &'static str> {
-        match self {
-            Self::Local { directory } if directory.is_dir() => Ok(()),
-            Self::Local { .. } => Err("Local issuance proof directory is missing."),
-            Self::S3 { client, bucket, .. } => client
-                .head_bucket()
-                .bucket(bucket)
+    pub async fn ready(&self) -> Result<()> {
+        if let Self::Dynamo { client, table } = self {
+            client
+                .get_item()
+                .table_name(table)
+                .key("pk", Av::S("health".into()))
                 .send()
                 .await
-                .map(|_| ())
-                .map_err(|_| "Issuance proof S3 bucket is unreachable."),
+                .map_err(|_| UNAVAILABLE)?;
+        }
+        Ok(())
+    }
+
+    pub fn prune(&self) {
+        if let Self::Local(state) = self {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.0.prune();
+            state.1.prune(now());
         }
     }
-}
 
-pub fn validate_record_id(id: &str) -> Result<()> {
-    if !is_lowercase_hex(id, 64) {
-        return Err(Error::bad_request(
-            "invalid_issuance_id",
-            "Invalid issuance record identifier.",
-        ));
+    pub async fn create(&self, challenge: &PendingChallenge) -> Result<String> {
+        let id = random_token();
+        match self {
+            Self::Local(state) => state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+                .insert(id.clone(), challenge.clone())?,
+            Self::Dynamo { client, table } => {
+                let data = serde_json::to_string(challenge).map_err(|_| UNAVAILABLE)?;
+                client
+                    .put_item()
+                    .table_name(table)
+                    .item("pk", Av::S(format!("challenge#{id}")))
+                    .item("payload", Av::S(data))
+                    .item("expiresAt", number(challenge.expires))
+                    .condition_expression("attribute_not_exists(pk)")
+                    .send()
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+            }
+        }
+        Ok(id)
     }
-    Ok(())
-}
 
-fn s3_key(prefix: &str, id: &str) -> String {
-    format!("{prefix}{id}.json")
-}
+    // DeleteItem with ALL_OLD gives exactly one replica the statement. Even a failed
+    // ownership check spends the challenge, but does not reserve the email.
+    pub async fn take(&self, id: &str) -> Result<PendingChallenge> {
+        match self {
+            Self::Local(state) => state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+                .take(id),
+            Self::Dynamo { client, table } => {
+                if id.len() != 43 {
+                    return Err(GONE);
+                }
+                let item = client
+                    .delete_item()
+                    .table_name(table)
+                    .key("pk", Av::S(format!("challenge#{id}")))
+                    .condition_expression("expiresAt > :now")
+                    .expression_attribute_values(":now", number(now()))
+                    .return_values(ReturnValue::AllOld)
+                    .send()
+                    .await
+                    .map_err(|err| {
+                        if err
+                            .as_service_error()
+                            .is_some_and(|e| e.is_conditional_check_failed_exception())
+                        {
+                            GONE
+                        } else {
+                            UNAVAILABLE
+                        }
+                    })?
+                    .attributes
+                    .ok_or(GONE)?;
+                let data = item
+                    .get("payload")
+                    .ok_or(UNAVAILABLE)?
+                    .as_s()
+                    .map_err(|_| UNAVAILABLE)?;
+                let challenge: PendingChallenge =
+                    serde_json::from_str(data).map_err(|_| UNAVAILABLE)?;
+                if challenge.expires <= now() {
+                    return Err(GONE);
+                }
+                Ok(challenge)
+            }
+        }
+    }
 
-fn is_s3_not_found(err: &SdkError<GetObjectError>) -> bool {
-    matches!(
-        err,
-        SdkError::ServiceError(ctx)
-            if matches!(ctx.err(), GetObjectError::NoSuchKey(_))
-                || ctx.raw().status().as_u16() == 404
-    )
+    pub async fn reserve_and_sign<T>(
+        &self,
+        request: &Reservation,
+        deadline: u64,
+        sign: impl FnOnce(u64, u64) -> Result<T>,
+    ) -> Result<T> {
+        let (client, table) = match self {
+            Self::Local(state) => {
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let time = now();
+                if time >= deadline {
+                    return Err(GONE);
+                }
+                return state.1.reserve_and_sign(request, time, sign);
+            }
+            Self::Dynamo { client, table } => (client, table),
+        };
+        let key = Av::S(format!(
+            "reservation#{}#{}",
+            request.issuer_schema_id,
+            hex::encode(request.uniqueness_id)
+        ));
+        let current = client
+            .get_item()
+            .table_name(table)
+            .key("pk", key.clone())
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .item;
+        let mut write = Put::builder().table_name(table).item("pk", key);
+        let existing: Option<ActiveRecord> = if let Some(item) = current {
+            let revision = item.get("revision").ok_or(UNAVAILABLE)?;
+            write = write
+                .condition_expression("revision = :previous")
+                .expression_attribute_values(":previous", revision.clone());
+            let data = item
+                .get("payload")
+                .ok_or(UNAVAILABLE)?
+                .as_s()
+                .map_err(|_| UNAVAILABLE)?;
+            Some(serde_json::from_str(data).map_err(|_| UNAVAILABLE)?)
+        } else {
+            write = write.condition_expression("attribute_not_exists(pk)");
+            None
+        };
+        let time = now();
+        if time >= deadline {
+            return Err(GONE);
+        }
+        let next = request.transition(existing, time)?;
+        // Never release a signature before the revision check and the global nonce claim commit.
+        let signed = sign(next.genesis_issued_at, next.active_until)?;
+        let reservation = write
+            .item("revision", Av::S(random_token()))
+            .item(
+                "payload",
+                Av::S(serde_json::to_string(&next).map_err(|_| UNAVAILABLE)?),
+            )
+            .item(
+                "expiresAt",
+                number(next.active_until + MAX_EVIDENCE_AGE_SECS + CLOCK_SKEW_SECS),
+            )
+            .build()
+            .map_err(|_| UNAVAILABLE)?;
+        let replay = Put::builder()
+            .table_name(table)
+            .item(
+                "pk",
+                Av::S(format!("replay#{}", hex::encode(request.replay_tag))),
+            )
+            .item("expiresAt", number(request.replay_until + CLOCK_SKEW_SECS))
+            .condition_expression("attribute_not_exists(pk)")
+            .build()
+            .map_err(|_| UNAVAILABLE)?;
+        client
+            .transact_write_items()
+            .transact_items(TransactWriteItem::builder().put(replay).build())
+            .transact_items(TransactWriteItem::builder().put(reservation).build())
+            .send()
+            .await
+            .map_err(|err| {
+                if let Some(TransactWriteItemsError::TransactionCanceledException(cancel)) =
+                    err.as_service_error()
+                {
+                    for (index, reason) in cancel.cancellation_reasons().iter().enumerate() {
+                        match reason.code() {
+                            Some("ConditionalCheckFailed") if index == 0 => {
+                                return EVIDENCE_ALREADY_USED;
+                            }
+                            Some("ConditionalCheckFailed" | "TransactionConflict") => {
+                                return CONFLICT;
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                UNAVAILABLE
+            })?;
+        Ok(signed)
+    }
 }

@@ -4,5 +4,5 @@ type = "bin"
 authors = ["Email credential PoC"]
 
 [dependencies]
-world_id_components = { path = "../circuit/vendor/world-id-components" }
+world_id_components = { path = "../.tools/world-id-protocol/crates/proof/noir/world-id-components" }
 email_claims = { path = "../email-claims" }

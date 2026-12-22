@@ -1,8 +1,6 @@
 use crate::{config::non_empty_env, requests::Category};
 use anyhow::{Context, ensure};
-use email_poc_runtime::{
-    CATEGORY_BOTH, CATEGORY_SCHOOL, CATEGORY_WORK, is_consumer_gmail_domain, is_valid_domain,
-};
+use email_poc_runtime::{is_consumer_gmail_domain, is_valid_domain};
 use serde::Deserialize;
 use std::{collections::HashMap, path::Path};
 
@@ -15,9 +13,8 @@ struct AllowlistEntry {
 type DomainIndex = HashMap<String, Vec<AllowlistEntry>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedOrganization {
+pub struct AllowlistMatch {
     pub category: Category,
-    pub category_mask: u8,
     pub organization: Option<String>,
 }
 
@@ -96,51 +93,33 @@ impl Allowlist {
         self.work.is_empty() && self.school.is_empty()
     }
 
-    /// Resolves a verified Workspace `(domain, hd)` against the `work` and `school` allowlists.
+    /// Returns every list that has the exact `(domain, hd)` pair, Work first.
     ///
-    /// Single-list matches auto-route regardless of `preferred`; dual-list matches honor
-    /// `preferred` (defaulting to `Category::Work`) with `category_mask = 3`.
-    pub fn resolve(
-        &self,
-        domain: &str,
-        raw_hd: &str,
-        preferred: Option<Category>,
-    ) -> Option<ResolvedOrganization> {
-        if is_consumer_gmail_domain(domain) || raw_hd.is_empty() {
-            return None;
+    /// An entry without `hd` accepts only `hd == domain`. Accept another `hd` (an alias domain
+    /// of the same Workspace) only with an explicit entry.
+    pub fn matches(&self, domain: &str, hd: &str) -> Vec<AllowlistMatch> {
+        if is_consumer_gmail_domain(domain) || is_consumer_gmail_domain(hd) {
+            return Vec::new();
         }
-        let hd = raw_hd.to_ascii_lowercase();
-        match (
-            find_match(&self.work, domain, &hd),
-            find_match(&self.school, domain, &hd),
-        ) {
-            (Some(work), Some(school)) => {
-                let category = preferred.unwrap_or(Category::Work);
-                let (primary, fallback) = match category {
-                    Category::Work => (work, school),
-                    Category::School => (school, work),
-                };
-                Some(ResolvedOrganization {
-                    category,
-                    category_mask: CATEGORY_BOTH,
-                    organization: primary
-                        .organization
-                        .clone()
-                        .or_else(|| fallback.organization.clone()),
-                })
-            }
-            (Some(work), None) => Some(ResolvedOrganization {
-                category: Category::Work,
-                category_mask: CATEGORY_WORK,
-                organization: work.organization.clone(),
-            }),
-            (None, Some(school)) => Some(ResolvedOrganization {
-                category: Category::School,
-                category_mask: CATEGORY_SCHOOL,
-                organization: school.organization.clone(),
-            }),
-            (None, None) => None,
-        }
+        [
+            (Category::Work, &self.work),
+            (Category::School, &self.school),
+        ]
+        .into_iter()
+        .filter_map(|(category, index)| {
+            find_match(index, domain, hd).map(|entry| AllowlistMatch {
+                category,
+                organization: entry.organization.clone(),
+            })
+        })
+        .collect()
+    }
+
+    /// The authoritative check at issuance: the entry for this category, if any.
+    pub fn find(&self, category: Category, domain: &str, hd: &str) -> Option<AllowlistMatch> {
+        self.matches(domain, hd)
+            .into_iter()
+            .find(|entry| entry.category == category)
     }
 }
 
@@ -148,7 +127,7 @@ fn find_match<'a>(index: &'a DomainIndex, domain: &str, hd: &str) -> Option<&'a 
     index
         .get(domain)?
         .iter()
-        .find(|entry| entry.hd.as_deref().is_none_or(|expected| expected == hd))
+        .find(|entry| entry.hd.as_deref().unwrap_or(domain) == hd)
 }
 
 fn parse_csv_index(raw: Option<&str>) -> anyhow::Result<DomainIndex> {

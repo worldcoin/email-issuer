@@ -93,7 +93,11 @@ jobs:
 
       - name: Run TypeScript typecheck and tests
         run: |
-          cargo build --locked --example test-server --example issuance-fixture
+          cargo build --locked --bin email-issuer
+          cargo build --locked --release --manifest-path proof/runtime/Cargo.toml --bin email-poc-runtime
+          proof/.tools/bin/provekit-cli prepare proof/.tools/world-id-protocol/crates/proof/noir/ownership-proof \
+            --pkp proof/.tools/ownership.pkp --pkv proof/.tools/ownership.pkv
+          cmp proof/.tools/ownership.pkv artifacts/ownership.pkv
           bun run typecheck
           bun run test
 

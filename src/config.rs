@@ -1,6 +1,6 @@
 use crate::{
     requests::{Category, Environment},
-    services::{allowlist::Allowlist, google::GoogleClient, sessions::random_bytes},
+    services::{allowlist::Allowlist, random_bytes},
 };
 use anyhow::{Context, ensure};
 use email_poc_runtime::{DEFAULT_SCHOOL_SCHEMA, DEFAULT_WORK_SCHEMA};
@@ -15,58 +15,36 @@ use std::{
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
-const FORBIDDEN_RETURN_SCHEMES: &[&str] = &[
-    "javascript",
-    "data",
-    "file",
-    "blob",
-    "vbscript",
-    "about",
-    "ws",
-    "wss",
-    "ftp",
-    "ftps",
-];
+/// Google OAuth client IDs must fit the circuit's 119-byte `aud` bound.
+const MAX_CLIENT_ID_BYTES: usize = 119;
 
 pub struct Config {
     pub environment: Environment,
     pub listen: SocketAddr,
     pub public_url: Url,
-    pub return_urls: Vec<Url>,
     pub cors_origins: Vec<Url>,
     pub gateway_url: Url,
     pub work_schema_id: u64,
     pub school_schema_id: u64,
-    pub google_client: Option<GoogleClient>,
+    /// The Google OAuth client ID that tokens must name as `aud`. No client secret: the
+    /// issuer never talks to Google's token endpoint.
+    pub google_client_id: Option<String>,
+    /// Trusted Google signing keys. Tokens never choose this URL.
+    pub google_jwks_url: Url,
     pub issuer_secret_signing_key: Option<Zeroizing<[u8; 32]>>,
     pub uniqueness_key: Option<Zeroizing<[u8; 32]>>,
-    pub issuance_s3_bucket: Option<String>,
-    pub issuance_s3_prefix: String,
-    pub issuance_s3_path_style: bool,
+    pub dynamodb_table: Option<String>,
     pub allowlist: Allowlist,
     pub private_dir: PathBuf,
     pub provekit_cli: PathBuf,
     pub ownership_key: PathBuf,
-    pub issuance_prover: PathBuf,
-    pub issuance_verifier: PathBuf,
+    pub evidence_verifier: PathBuf,
 }
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let env_or =
             |name: &str, default: &str| non_empty_env(name).unwrap_or_else(|| default.to_owned());
-        let google_client = match (
-            non_empty_env("GOOGLE_CLIENT_ID"),
-            non_empty_env("GOOGLE_CLIENT_SECRET"),
-        ) {
-            (Some(client_id), Some(client_secret)) => Some(GoogleClient {
-                client_id,
-                client_secret,
-            }),
-            (None, None) => None,
-            _ => anyhow::bail!("Set both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, or neither"),
-        };
-
         let config = Self {
             environment: env_or("ENVIRONMENT", "staging").parse()?,
             listen: env_or("LISTEN_ADDR", "127.0.0.1:4180")
@@ -75,10 +53,6 @@ impl Config {
             public_url: env_or("PUBLIC_URL", "http://localhost:4180")
                 .parse()
                 .context("Invalid PUBLIC_URL")?,
-            return_urls: parse_url_list(
-                &env_or("RETURN_URLS", "http://localhost:4173/email-poc"),
-                "RETURN_URLS",
-            )?,
             cors_origins: non_empty_env("CORS_ORIGINS")
                 .map(|raw| parse_url_list(&raw, "CORS_ORIGINS"))
                 .transpose()?
@@ -91,18 +65,21 @@ impl Config {
             .context("Invalid WORLD_ID_GATEWAY_URL")?,
             work_schema_id: env_schema("ISSUER_SCHEMA_ID_WORK", DEFAULT_WORK_SCHEMA)?,
             school_schema_id: env_schema("ISSUER_SCHEMA_ID_SCHOOL", DEFAULT_SCHOOL_SCHEMA)?,
-            google_client,
+            google_client_id: non_empty_env("GOOGLE_CLIENT_ID"),
+            google_jwks_url: env_or(
+                "GOOGLE_JWKS_URL",
+                "https://www.googleapis.com/oauth2/v3/certs",
+            )
+            .parse()
+            .context("Invalid GOOGLE_JWKS_URL")?,
             issuer_secret_signing_key: env_key("ISSUER_SECRET_SIGNING_KEY")?,
             uniqueness_key: env_key("UNIQUENESS_KEY")?,
-            issuance_s3_bucket: non_empty_env("ISSUANCE_S3_BUCKET"),
-            issuance_s3_prefix: normalize_s3_prefix(non_empty_env("ISSUANCE_S3_PREFIX")),
-            issuance_s3_path_style: non_empty_env("AWS_ENDPOINT_URL").is_some(),
+            dynamodb_table: non_empty_env("DYNAMODB_TABLE"),
             allowlist: Allowlist::from_env()?,
             private_dir: env_or("PRIVATE_DIR", ".private").into(),
             provekit_cli: env_or("PROVEKIT_CLI", "proof/.tools/bin/provekit-cli").into(),
             ownership_key: env_or("OWNERSHIP_KEY", "artifacts/ownership.pkv").into(),
-            issuance_prover: env_or("ISSUANCE_PROVER", "artifacts/issuance.pkp").into(),
-            issuance_verifier: env_or("ISSUANCE_VERIFIER", "artifacts/issuance.pkv").into(),
+            evidence_verifier: env_or("EVIDENCE_VERIFIER", "artifacts/evidence.pkv").into(),
         };
         config.validate()?;
         Ok(config)
@@ -111,13 +88,13 @@ impl Config {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure_web_url(&self.public_url, true, "PUBLIC_URL")?;
         ensure_web_url(&self.gateway_url, false, "WORLD_ID_GATEWAY_URL")?;
+        ensure_web_url(&self.google_jwks_url, false, "GOOGLE_JWKS_URL")?;
         ensure!(
-            !self.return_urls.is_empty(),
-            "Configure at least one RETURN_URLS entry"
+            self.google_client_id
+                .as_deref()
+                .is_none_or(|id| !id.is_empty() && id.len() <= MAX_CLIENT_ID_BYTES),
+            "GOOGLE_CLIENT_ID must be 1 to {MAX_CLIENT_ID_BYTES} bytes"
         );
-        for url in &self.return_urls {
-            validate_return_url(url)?;
-        }
         for origin in &self.cors_origins {
             ensure_web_url(origin, true, "CORS_ORIGINS")?;
         }
@@ -129,40 +106,44 @@ impl Config {
             self.work_schema_id != self.school_schema_id,
             "ISSUER_SCHEMA_ID_WORK and ISSUER_SCHEMA_ID_SCHOOL must be distinct"
         );
-        if self.requires_provisioned_secrets() {
+        ensure!(
+            self.dynamodb_table.is_some() || (!self.is_https() && self.listen.ip().is_loopback()),
+            "DYNAMODB_TABLE is required outside the local loopback demo"
+        );
+        if self.environment.is_production() {
             ensure!(
                 self.is_https(),
                 "PUBLIC_URL must use HTTPS when ENVIRONMENT=production"
             );
+        }
+        if self.requires_provisioned_secrets() {
             ensure!(
-                self.google_client.is_some(),
-                "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are required when PUBLIC_URL uses HTTPS or ENVIRONMENT=production"
+                self.google_client_id.is_some(),
+                "GOOGLE_CLIENT_ID is required for persistent deployments"
             );
             ensure!(
                 self.issuer_secret_signing_key.is_some(),
-                "ISSUER_SECRET_SIGNING_KEY is required when PUBLIC_URL uses HTTPS or ENVIRONMENT=production"
+                "ISSUER_SECRET_SIGNING_KEY is required for persistent deployments"
             );
             ensure!(
                 self.uniqueness_key.is_some(),
-                "UNIQUENESS_KEY is required when PUBLIC_URL uses HTTPS or ENVIRONMENT=production"
+                "UNIQUENESS_KEY is required for persistent deployments"
             );
         }
-        if self.environment.is_production() {
-            ensure!(
-                self.issuance_s3_bucket.is_some(),
-                "ISSUANCE_S3_BUCKET is required when ENVIRONMENT=production"
-            );
-            ensure!(
-                !self.allowlist.is_empty(),
-                "Configure a non-empty allowlist when ENVIRONMENT=production"
-            );
-        }
+        // Uniqueness is a prototype issuer HMAC over a guessable email digest. It must not
+        // protect real accounts, so production cannot start until the OPRF replaces it.
+        ensure!(
+            !self.environment.is_production(),
+            "ENVIRONMENT=production is disabled: email uniqueness is a prototype issuer HMAC"
+        );
 
         for (path, message) in [
             (&self.provekit_cli, "Build the proof tools first"),
             (&self.ownership_key, "The ownership verifier key is missing"),
-            (&self.issuance_prover, "Build the issuance prover first"),
-            (&self.issuance_verifier, "Build the issuance verifier first"),
+            (
+                &self.evidence_verifier,
+                "Build the email evidence verifier first",
+            ),
         ] {
             ensure!(path.is_file(), "{message}");
         }
@@ -183,7 +164,7 @@ impl Config {
     }
 
     pub fn requires_provisioned_secrets(&self) -> bool {
-        self.is_https() || self.environment.is_production()
+        self.dynamodb_table.is_some() || self.is_https() || self.environment.is_production()
     }
 
     pub fn public_origin(&self) -> String {
@@ -191,25 +172,12 @@ impl Config {
     }
 
     pub fn allowed_cors_origins(&self) -> Vec<String> {
-        self.return_urls
+        self.cors_origins
             .iter()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .chain(&self.cors_origins)
             .map(|url| url.origin().ascii_serialization())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
-    }
-
-    pub fn match_return_url(&self, raw: &str) -> Option<Url> {
-        self.return_urls
-            .iter()
-            .find(|allowed| allowed.as_str() == raw)
-            .cloned()
-    }
-
-    pub fn default_return_url(&self) -> &Url {
-        &self.return_urls[0]
     }
 
     pub const fn schema_id_for(&self, category: Category) -> u64 {
@@ -219,24 +187,10 @@ impl Config {
         }
     }
 
-    pub fn callback_url(&self) -> Url {
-        self.public_path("v1/google/callback")
-    }
-
-    pub fn authorize_url(&self, enrollment_id: &str) -> Url {
-        self.public_path(&format!("v1/enrollments/{enrollment_id}/authorize"))
-    }
-
-    pub fn start_url(&self, enrollment_id: &str, token: &str) -> Url {
-        let mut url = self.public_path(&format!("v1/enrollments/{enrollment_id}/start"));
-        url.query_pairs_mut().append_pair("token", token);
-        url
-    }
-
-    fn public_path(&self, path: &str) -> Url {
-        self.public_url
-            .join(path)
-            .expect("relative issuer path is valid")
+    pub fn category_for(&self, issuer_schema_id: u64) -> Option<Category> {
+        [Category::Work, Category::School]
+            .into_iter()
+            .find(|&category| self.schema_id_for(category) == issuer_schema_id)
     }
 }
 
@@ -378,13 +332,6 @@ fn parse_url_list(raw: &str, env_name: &str) -> anyhow::Result<Vec<Url>> {
         .collect()
 }
 
-fn normalize_s3_prefix(raw: Option<String>) -> String {
-    match raw.as_deref().map(|value| value.trim_matches('/')) {
-        Some(trimmed) if !trimmed.is_empty() => format!("{trimmed}/"),
-        _ => String::new(),
-    }
-}
-
 fn ensure_web_url(url: &Url, require_origin: bool, label: &str) -> anyhow::Result<()> {
     ensure!(
         is_https_or_loopback_http(url),
@@ -405,27 +352,6 @@ fn ensure_clean_url(url: &Url) -> anyhow::Result<()> {
             && url.fragment().is_none()
             && url.query().is_none(),
         "Use a URL without credentials, a query, or a fragment"
-    );
-    Ok(())
-}
-
-fn validate_return_url(url: &Url) -> anyhow::Result<()> {
-    ensure_clean_url(url)?;
-    if is_https_or_loopback_http(url) {
-        return Ok(());
-    }
-    let scheme = url.scheme();
-    ensure!(
-        scheme != "http",
-        "HTTP return URLs are only allowed on loopback addresses"
-    );
-    ensure!(
-        !FORBIDDEN_RETURN_SCHEMES.contains(&scheme),
-        "Unsupported return URL scheme: {scheme}"
-    );
-    ensure!(
-        url.has_host() || (!url.path().is_empty() && url.path() != "/"),
-        "Custom return URL must include a host or path (e.g. worldid://email-callback)"
     );
     Ok(())
 }

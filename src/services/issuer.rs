@@ -1,39 +1,16 @@
-use super::issuance::IssuanceSummary;
 use crate::{
     config::load_or_create_key,
     error::{Error, Result},
-    requests::{Category, Environment, Operation, Provider},
 };
 use email_poc_runtime::{
-    CredentialParams, EdDSAPrivateKey, IssuedCredential, PublicKeyCoords, issue_credential,
+    CredentialParams, EdDSAPrivateKey, FieldElement, PublicKeyCoords, issue_credential,
 };
-use serde::Serialize;
 use std::path::Path;
 use zeroize::Zeroizing;
 
 pub struct Issuer {
     seed: Zeroizing<[u8; 32]>,
     public: PublicKeyCoords,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompletedCredential {
-    pub category: Category,
-    pub category_mask: u8,
-    pub issuer_schema_id: u64,
-    pub environment: Environment,
-    pub provider: Provider,
-    pub operation: Operation,
-    pub binding: &'static str,
-    pub email: String,
-    pub domain: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub organization: Option<String>,
-    /// Standard Base64-encoded UTF-8 JSON bytes of `world_id_primitives::Credential`.
-    pub credential: String,
-    pub issuer: PublicKeyCoords,
-    pub issuance: IssuanceSummary,
 }
 
 impl Issuer {
@@ -61,9 +38,10 @@ impl Issuer {
         &self.public
     }
 
-    pub fn issue(&self, email: &str, params: CredentialParams) -> Result<IssuedCredential> {
+    /// Signs a standard Credential V1 with `claims = [commitment, verified_at, POLICY_ID, 0...]`.
+    pub fn issue(&self, commitment: FieldElement, params: CredentialParams) -> Result<String> {
         let signer = EdDSAPrivateKey::from_bytes(*self.seed);
-        issue_credential(&signer, email, params).map_err(|_| {
+        issue_credential(&signer, commitment, params).map_err(|_| {
             Error::unavailable("signing_failed", "The credential could not be signed.")
         })
     }

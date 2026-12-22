@@ -1,8 +1,5 @@
 use super::provekit::ProveKit;
-use crate::{
-    error::{Error, Result},
-    requests::{BindingChallenge, OwnershipSubmission, Subject},
-};
+use crate::error::{Error, Result};
 use email_poc_runtime::{FieldElement, convert_ownership_proof};
 use reqwest::Client;
 use serde::Deserialize;
@@ -11,12 +8,10 @@ use url::Url;
 
 const MAX_ENCODED_PROOF_LEN: usize = 1_500_000;
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
-const INVALID_PROOF: Error = Error::bad_request(
+const INVALID_PROOF: Error = Error::unprocessable(
     "invalid_ownership_proof",
     "Invalid account ownership proof.",
 );
-const INVALID_CHALLENGE: Error =
-    Error::unavailable("invalid_challenge", "The challenge field is invalid.");
 const VERIFIER_UNAVAILABLE: Error =
     Error::unavailable("verifier_unavailable", "The verifier is not available.");
 
@@ -28,20 +23,20 @@ pub struct Ownership {
 }
 
 impl Ownership {
+    /// Verifies an unchanged WIP-103-001 ownership proof for `subject` under the issuer's
+    /// `nonce` and `context`, then checks that its registry root is valid.
     pub async fn verify(
         &self,
-        submission: &OwnershipSubmission,
-        subject: Subject,
-        challenge: &BindingChallenge,
+        proof: &str,
+        subject: FieldElement,
+        nonce: FieldElement,
+        context: FieldElement,
     ) -> Result<()> {
-        if submission.proof.len() > MAX_ENCODED_PROOF_LEN {
+        if proof.len() > MAX_ENCODED_PROOF_LEN {
             return Err(INVALID_PROOF);
         }
-        let nonce: FieldElement = challenge.nonce.parse().map_err(|_| INVALID_CHALLENGE)?;
-        let context: FieldElement = challenge.context.parse().map_err(|_| INVALID_CHALLENGE)?;
         let converted =
-            convert_ownership_proof(&submission.proof, subject.as_field(), nonce, context)
-                .map_err(|_| INVALID_PROOF)?;
+            convert_ownership_proof(proof, subject, nonce, context).map_err(|_| INVALID_PROOF)?;
 
         let directory = tempfile::tempdir().map_err(|_| VERIFIER_UNAVAILABLE)?;
         let proof_path = directory.path().join("proof.json");
@@ -56,7 +51,7 @@ impl Ownership {
             .await
         {
             tracing::warn!(reason = %err, "Ownership proof verification failed");
-            return Err(Error::bad_request(
+            return Err(Error::unprocessable(
                 "invalid_ownership_proof",
                 "The cryptographic ownership proof is invalid.",
             ));
@@ -93,7 +88,7 @@ impl Ownership {
 
         if !response.valid {
             tracing::warn!("Ownership proof referenced an invalid or expired World ID root");
-            return Err(Error::bad_request(
+            return Err(Error::unprocessable(
                 "invalid_merkle_root",
                 "The account root is invalid or expired. Refresh your World ID and try again.",
             ));

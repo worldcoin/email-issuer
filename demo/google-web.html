@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Verify email · World ID</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f7;color:#151719;font:16px/1.5 system-ui,sans-serif;min-height:100svh;display:grid;place-items:center;padding:18px}
+main{width:min(100%,448px);padding:clamp(22px,5vw,40px);background:white;border:1px solid #e6e8ea;border-radius:26px;box-shadow:0 12px 36px #15233608}
+header{display:flex;align-items:center;gap:9px;font-weight:650;letter-spacing:-.5px}small{margin-left:auto;letter-spacing:.06em;font:600 11px system-ui;color:#52606f;background:#f1f4f6;padding:5px 10px;border-radius:18px}
+h1{font-size:30px;letter-spacing:-1.3px;line-height:1.15;margin:42px 0 14px}p{margin:0;color:#545d66;overflow-wrap:anywhere}strong{color:#1a222a}
+#action{margin:28px 0;min-height:44px;display:grid;align-items:center}footer{border-top:1px solid #e6e8ea;padding-top:20px;font-size:13px;color:#59636d}
+button{font:inherit;background:#14181b;border:0;border-radius:24px;color:white;padding:11px 20px;cursor:pointer}
+</style>
+<main>
+  <header><svg width="29" height="29" viewBox="0 0 30 30" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="15" cy="15" r="13"/><ellipse cx="15" cy="15" rx="6" ry="13"/><path d="M2 15h26M5 7q10 6 20 0M5 23q10-6 20 0"/></svg> World ID <small>LOCAL TEST</small></header>
+  <section aria-live="polite">
+    <h1>Verify your email</h1>
+    <p id="detail">Use a Google Workspace test account at <strong id="domain"></strong>.</p>
+    <div id="action">Loading Google sign-in…</div>
+  </section>
+  <footer>The computer running the CLI receives your Google ID token. The issuer can check guesses about your email. Use a test account only.</footer>
+</main>
+<script nonce="SCRIPT_NONCE">
+const config = SIGN_IN_CONFIG;
+const heading = document.querySelector('h1'), detail = document.querySelector('#detail'), action = document.querySelector('#action');
+document.querySelector('#domain').textContent = config.domain;
+function unavailable() {
+  action.innerHTML = '<button type="button">Retry Google sign-in</button>';
+  action.firstChild.onclick = () => location.reload();
+  detail.textContent = 'Google sign-in could not load. Check your connection and browser settings.';
+}
+function ready() {
+  action.replaceChildren();
+  google.accounts.id.initialize({client_id:config.clientId, nonce:config.nonce, ux_mode:'popup', auto_select:false, callback:prove});
+  google.accounts.id.renderButton(action, {theme:'outline', size:'large', shape:'pill', locale:'en', width:Math.min(360, action.clientWidth)});
+}
+async function prove({credential}) {
+  action.remove();
+  detail.style.marginBottom = '28px';
+  heading.textContent = 'Verifying your email…';
+  detail.textContent = 'Keep this page open while the local prover checks your sign-in and World ID.';
+  try {
+    const response = await fetch('/prove', {method:'POST', credentials:'omit', redirect:'error', headers:{'Content-Type':'application/jwt','X-Wallet-Request':config.csrf}, body:credential});
+    const {category} = await response.json();
+    if (!response.ok || !['work','school'].includes(category)) throw Error();
+    heading.textContent = (category === 'work' ? 'Work' : 'School') + ' ID verified';
+    detail.textContent = 'The local test credential passed verification. It was not saved to World App. You can close this tab.';
+  } catch {
+    heading.textContent = 'Verification failed';
+    detail.textContent = 'Restart the CLI and sign in again with a test account from the configured Workspace.';
+  }
+}
+const script = document.createElement('script');
+script.src = 'https://accounts.google.com/gsi/client';
+script.onload = ready; script.onerror = unavailable;
+document.head.append(script);
+</script>
+</html>
