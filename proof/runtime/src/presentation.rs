@@ -18,6 +18,8 @@ struct WitnessData {
     factor: FieldElement,
     credential: Value,
     email: String,
+    #[serde(rename = "emailSalt")]
+    email_salt: FieldElement,
     holder_commitment: Option<Value>,
     holder_blinder: Option<Value>,
     leaf_index: Option<Value>,
@@ -38,7 +40,12 @@ struct SignedCredentialWitness {
 }
 
 /// Builds the Noir witness map for either the live World ID circuit or the standalone fixture circuit.
-pub fn inputs(request: Value, data: Value) -> Result<Value, String> {
+pub fn inputs(mut request: Value, data: Value) -> Result<Value, String> {
+    let request_fields = request.as_object_mut().ok_or("Invalid proof request")?;
+    // Requests that predate `genesis_issued_at_min` keep accepting any enrollment time.
+    request_fields
+        .entry("genesis_issued_at_min")
+        .or_insert_with(|| json!("0"));
     let data: WitnessData = serde_json::from_value(data)
         .map_err(|e| format!("Invalid credential witness data: {e}"))?;
     let is_live = data.binding.as_deref() == Some("world-id");
@@ -89,6 +96,7 @@ pub fn inputs(request: Value, data: Value) -> Result<Value, String> {
             "signed": signed,
             "email": email,
             "email_len": data.email.len(),
+            "email_salt": data.email_salt.to_u256().to_string(),
         }));
     }
 
@@ -118,6 +126,7 @@ pub fn inputs(request: Value, data: Value) -> Result<Value, String> {
         "signed": signed,
         "email": email,
         "email_len": data.email.len(),
+        "email_salt": data.email_salt.to_u256().to_string(),
     }))
 }
 
@@ -135,8 +144,7 @@ mod tests {
     use super::*;
     use crate::{
         credential::{
-            issue_credential, CredentialParams, CATEGORY_WORK, CREDENTIAL_TTL_SECS,
-            DEFAULT_WORK_SCHEMA,
+            issue_credential, CredentialParams, CREDENTIAL_TTL_SECS, DEFAULT_WORK_SCHEMA,
         },
         fixture::fixture,
     };
@@ -157,37 +165,51 @@ mod tests {
     #[test]
     fn builds_fixture_and_live_witness_inputs() {
         let fixture_inputs = inputs(sample_request(), fixture()).unwrap();
+        assert_eq!(fixture_inputs["request"]["genesis_issued_at_min"], "0");
         assert!(fixture_inputs["account"]["sig"]["s"].is_string());
         assert_eq!(fixture_inputs["email_len"], 22);
         assert_eq!(fixture_inputs["issuer_schema_id"], "65001");
+        assert_eq!(fixture_inputs["email_salt"], "987654321");
 
         let issuer = EdDSAPrivateKey::from_bytes([7; 32]);
         let factor = FieldElement::from(99_u64);
         let subject = Credential::compute_sub(1, factor);
         let now = 1_794_873_600;
-        let issued = issue_credential(
+        let email_salt = FieldElement::from(11_u64);
+        let credential = issue_credential(
             &issuer,
-            "alice@acme.example",
+            crate::email::email_commitment("alice@acme.example", email_salt).unwrap(),
             CredentialParams {
                 issuer_schema_id: DEFAULT_WORK_SCHEMA,
                 subject,
                 genesis_issued_at: now,
                 expires_at: now + CREDENTIAL_TTL_SECS,
                 verified_at: now,
-                category_mask: CATEGORY_WORK,
             },
         )
         .unwrap();
-        let mut live = serde_json::to_value(issued).unwrap();
+        let mut live = json!({
+            "email": "alice@acme.example",
+            "credential": credential,
+            "issuer": crate::credential::PublicKeyCoords::from(&issuer.public()),
+            "emailSalt": email_salt.to_string(),
+        });
         live["binding"] = json!("world-id");
         live["factor"] = json!(factor.to_string());
         live["holder_commitment"] = json!(format!("0x{:064x}", 123));
         live["holder_blinder"] = json!("456");
         live["leaf_index"] = json!("1");
 
-        let live_inputs = inputs(sample_request(), live).unwrap();
+        let mut request = sample_request();
+        request["genesis_issued_at_min"] = json!("1700000000");
+        let live_inputs = inputs(request, live).unwrap();
+        assert_eq!(
+            live_inputs["request"]["genesis_issued_at_min"],
+            "1700000000"
+        );
         assert_eq!(live_inputs["leaf_index"], "1");
         assert_eq!(live_inputs["email_len"], 18);
+        assert_eq!(live_inputs["email_salt"], "11");
         assert_eq!(live_inputs["issuer_schema_id"], "65001");
         assert!(live_inputs.get("account").is_none());
     }

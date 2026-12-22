@@ -1,35 +1,39 @@
-use super::sessions::{constant_time_eq, random_bytes};
+use super::{constant_time_eq, evidence::MAX_EVIDENCE_AGE_SECS};
 use crate::{
     config::load_or_create_key,
     error::{Error, Result},
     requests::Operation,
 };
-use email_poc_runtime::CREDENTIAL_TTL_SECS;
+use email_poc_runtime::{CREDENTIAL_TTL_SECS, FieldElement};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    path::Path,
-};
+use std::{collections::HashMap, path::Path};
 use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const UNIQUENESS_DOMAIN: &[u8] = b"WORLD-ID/EMAIL/UNIQUENESS\0";
-const PENDING_LEASE_TTL_SECS: u64 = 600;
+const UNIQUENESS_DOMAIN: &[u8] = b"WORLD-ID/EMAIL/UNIQUENESS/PROTOTYPE-HMAC\0";
 const EMAIL_ALREADY_CLAIMED: Error = Error::conflict(
     "email_already_claimed",
     "This email address is already linked to another World ID.",
     false,
 );
+pub(super) const EVIDENCE_ALREADY_USED: Error = Error::conflict(
+    "evidence_already_used",
+    "This Google sign-in was already used. Sign in again.",
+    false,
+);
 
-/// Derives the non-invertible uniqueness identifier `U` for a Policy v1 canonical email address.
+/// Maps the circuit-bound email digest to the uniqueness key `U`.
 ///
-/// TODO(oprf): Replace `KeyedHashUniqueness` with the World ID threshold BabyJubJub OPRF client
-/// (`WIP-100 §3.4/§3.6`, domain separator `WORLD-ID/EMAIL/UNIQUENESS`) once the dedicated
-/// `oprf_key_id` is provisioned on the OPRF nodes.
+/// PROTOTYPE ONLY. `KeyedHashUniqueness` is an issuer-held HMAC over a deterministic,
+/// unsalted digest. The issuer sees the digest, so it can confirm any guessed address
+/// (`email_digest(guess) == digest`) with no rate limit. It hides nothing from the issuer and
+/// exists only so synthetic accounts can exercise the reservation table. Replace it with the
+/// threshold OPRF before any real account uses this service. `Config::validate` refuses to
+/// start in production while this is the only implementation.
 pub trait EmailUniqueness: Send + Sync {
-    fn evaluate(&self, canonical_email: &str) -> Result<[u8; 32]>;
+    fn evaluate(&self, email_digest: FieldElement) -> Result<[u8; 32]>;
 }
 
 pub struct KeyedHashUniqueness {
@@ -58,7 +62,7 @@ impl KeyedHashUniqueness {
 }
 
 impl EmailUniqueness for KeyedHashUniqueness {
-    fn evaluate(&self, canonical_email: &str) -> Result<[u8; 32]> {
+    fn evaluate(&self, email_digest: FieldElement) -> Result<[u8; 32]> {
         let mut mac = HmacSha256::new_from_slice(&*self.key).map_err(|_| {
             Error::unavailable(
                 "uniqueness_unavailable",
@@ -66,80 +70,102 @@ impl EmailUniqueness for KeyedHashUniqueness {
             )
         })?;
         mac.update(UNIQUENESS_DOMAIN);
-        mac.update(canonical_email.as_bytes());
+        mac.update(&email_digest.to_be_bytes());
         Ok(mac.finalize().into_bytes().into())
     }
 }
 
-#[derive(Clone, Copy)]
-struct ActiveRecord {
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) struct ActiveRecord {
     subject: [u8; 32],
-    genesis_issued_at: u64,
-    active_until: u64,
-}
-
-enum EntryState {
-    Active(ActiveRecord),
-    Pending {
-        lease_id: [u8; 32],
-        previous: Option<ActiveRecord>,
-        next: ActiveRecord,
-        lease_expires_at: u64,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ReservationLease {
-    key: ([u8; 32], u64),
-    lease_id: [u8; 32],
     pub genesis_issued_at: u64,
-    pub expires_at: u64,
+    pub active_until: u64,
 }
 
-/// Active email uniqueness reservation table keyed by `(U, issuer_schema_id)`.
+/// One accepted request, ready for the atomic reservation and signing step.
+pub struct Reservation {
+    pub uniqueness_id: [u8; 32],
+    pub issuer_schema_id: u64,
+    pub subject: [u8; 32],
+    pub operation: Operation,
+    pub verified_at: u64,
+    pub replay_tag: [u8; 32],
+    /// Keep the replay marker until the evidence can no longer be accepted.
+    pub replay_until: u64,
+}
+
+/// Email reservations keyed by `(U, issuer_schema_id)`, plus consumed sign-in replay tags.
 ///
-/// Separate schemas (`work` and `school`) have independent namespaces, allowing an overlapping
-/// dual-list domain address to hold both a Work ID and a School ID concurrently if desired.
+/// Work and School are separate namespaces: one address may hold one of each. One Google
+/// sign-in yields at most one credential, across both schemas.
 #[derive(Default)]
 pub struct Reservations {
-    entries: HashMap<([u8; 32], u64), EntryState>,
+    entries: HashMap<([u8; 32], u64), ActiveRecord>,
+    replays: HashMap<[u8; 32], u64>,
 }
 
 impl Reservations {
-    pub fn begin(
+    /// Applies the reservation rule, then calls `sign(genesis, expiry)`. Records the reservation
+    /// and the replay marker only if signing succeeds. Run it under the state lock so that the
+    /// check, the signature, and the commit are one atomic step.
+    pub fn reserve_and_sign<T>(
         &mut self,
-        uniqueness_id: [u8; 32],
-        issuer_schema_id: u64,
-        subject: &[u8; 32],
-        operation: Operation,
-        now_secs: u64,
-    ) -> Result<ReservationLease> {
-        self.prune_expired(now_secs);
-        let key = (uniqueness_id, issuer_schema_id);
-        let existing = match self.entries.get(&key) {
-            None => None,
-            Some(EntryState::Active(record)) => Some(*record),
-            Some(EntryState::Pending { next, .. }) => {
-                return Err(if constant_time_eq(&next.subject, subject) {
-                    Error::conflict(
-                        "issuance_in_progress",
-                        "Credential issuance for this email is already in progress.",
-                        true,
-                    )
-                } else {
-                    EMAIL_ALREADY_CLAIMED
-                });
-            }
-        };
+        request: &Reservation,
+        now: u64,
+        sign: impl FnOnce(u64, u64) -> Result<T>,
+    ) -> Result<T> {
+        self.prune(now);
+        if self.replays.contains_key(&request.replay_tag) {
+            return Err(EVIDENCE_ALREADY_USED);
+        }
+        let key = (request.uniqueness_id, request.issuer_schema_id);
+        let next = request.transition(self.entries.get(&key).copied(), now)?;
+        let signed = sign(next.genesis_issued_at, next.active_until)?;
+        self.entries.insert(key, next);
+        self.replays
+            .insert(request.replay_tag, request.replay_until);
+        Ok(signed)
+    }
 
-        let next = match (operation, existing) {
-            (_, Some(record)) if !constant_time_eq(&record.subject, subject) => {
+    pub fn prune(&mut self, now: u64) {
+        // Keep the expiry watermark until no pre-expiry evidence can still be accepted.
+        self.entries
+            .retain(|_, record| record.active_until.saturating_add(MAX_EVIDENCE_AGE_SECS) > now);
+        self.replays.retain(|_, until| *until > now);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.replays.is_empty()
+    }
+}
+
+impl Reservation {
+    pub(super) fn transition(
+        &self,
+        existing: Option<ActiveRecord>,
+        now: u64,
+    ) -> Result<ActiveRecord> {
+        let request = self;
+        // A signup just before expiry cannot transfer the address after expiry.
+        if let Some(record) = existing
+            && record.active_until <= now
+            && request.verified_at < record.active_until
+        {
+            return Err(Error::conflict(
+                "sign_in_again",
+                "Sign in again after the previous credential expired.",
+                false,
+            ));
+        }
+        let existing = existing.filter(|record| record.active_until > now);
+        let next = match (request.operation, existing) {
+            (_, Some(record)) if !constant_time_eq(&record.subject, &request.subject) => {
                 return Err(EMAIL_ALREADY_CLAIMED);
             }
             (Operation::Enroll, None) => ActiveRecord {
-                subject: *subject,
-                genesis_issued_at: now_secs,
-                active_until: next_expiry(now_secs)?,
+                subject: request.subject,
+                genesis_issued_at: request.verified_at,
+                active_until: next_expiry(request.verified_at)?,
             },
             (Operation::Enroll, Some(_)) => {
                 return Err(Error::conflict(
@@ -149,92 +175,35 @@ impl Reservations {
                 ));
             }
             (Operation::Renew | Operation::Reissue, None) => {
-                return Err(Error::not_found(
+                return Err(Error::conflict(
                     "reservation_not_found",
-                    "No active enrollment exists for this email. Start a new enrollment instead.",
+                    "No active enrollment exists for this email. Enroll instead.",
+                    false,
                 ));
             }
-            (Operation::Renew, Some(record)) => ActiveRecord {
-                active_until: next_expiry(now_secs)?,
-                ..record
-            },
+            (Operation::Renew, Some(record)) => {
+                let active_until = next_expiry(request.verified_at)?;
+                if active_until <= record.active_until {
+                    return Err(Error::conflict(
+                        "renewal_not_later",
+                        "Renewal needs a newer sign-in than the current credential.",
+                        false,
+                    ));
+                }
+                ActiveRecord {
+                    active_until,
+                    ..record
+                }
+            }
             (Operation::Reissue, Some(record)) => record,
         };
 
-        let lease_id = random_bytes();
-        self.entries.insert(
-            key,
-            EntryState::Pending {
-                lease_id,
-                previous: existing,
-                next,
-                lease_expires_at: now_secs.saturating_add(PENDING_LEASE_TTL_SECS),
-            },
-        );
-        Ok(ReservationLease {
-            key,
-            lease_id,
-            genesis_issued_at: next.genesis_issued_at,
-            expires_at: next.active_until,
-        })
-    }
-
-    pub fn commit(&mut self, lease: &ReservationLease) {
-        if let Entry::Occupied(mut entry) = self.entries.entry(lease.key)
-            && let EntryState::Pending { lease_id, next, .. } = entry.get()
-            && constant_time_eq(lease_id, &lease.lease_id)
-        {
-            entry.insert(EntryState::Active(*next));
-        }
-    }
-
-    pub fn rollback(&mut self, lease: &ReservationLease) {
-        if let Entry::Occupied(mut entry) = self.entries.entry(lease.key)
-            && let EntryState::Pending {
-                lease_id, previous, ..
-            } = entry.get()
-            && constant_time_eq(lease_id, &lease.lease_id)
-        {
-            match *previous {
-                Some(prev) => {
-                    entry.insert(EntryState::Active(prev));
-                }
-                None => {
-                    entry.remove();
-                }
-            }
-        }
-    }
-
-    pub fn prune_expired(&mut self, now_secs: u64) {
-        self.entries.retain(|_, state| match *state {
-            EntryState::Active(record) => record.active_until > now_secs,
-            EntryState::Pending {
-                previous,
-                lease_expires_at,
-                ..
-            } => {
-                if lease_expires_at > now_secs {
-                    return true;
-                }
-                match previous.filter(|prev| prev.active_until > now_secs) {
-                    Some(prev) => {
-                        *state = EntryState::Active(prev);
-                        true
-                    }
-                    None => false,
-                }
-            }
-        });
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        Ok(next)
     }
 }
 
-fn next_expiry(now_secs: u64) -> Result<u64> {
-    now_secs
+fn next_expiry(verified_at: u64) -> Result<u64> {
+    verified_at
         .checked_add(CREDENTIAL_TTL_SECS)
         .ok_or_else(|| Error::unavailable("expiry_overflow", "Credential expiry overflow."))
 }

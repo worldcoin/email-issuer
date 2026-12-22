@@ -14,6 +14,7 @@ fn main(
     signed: CredentialInputs,
     email: [u8; EMAIL_MAX],
     email_len: u32,
+    email_salt: Field,
 ) {
     assert(request.nonce != 0, "nonce must not be zero");
     assert(request.audience != 0, "audience must not be zero");
@@ -23,5 +24,5 @@ fn main(
         credential::compute_sub(leaf_index, holder_blinder) == holder_commitment,
         "wrong holder commitment",
     );
-    verify(request, issuer, issuer_schema_id, leaf_index, signed, email, email_len);
+    verify(request, issuer, issuer_schema_id, leaf_index, signed, email, email_len, email_salt);
 }

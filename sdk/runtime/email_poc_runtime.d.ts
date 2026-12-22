@@ -58,11 +58,30 @@ export class Verifier {
     verifyJs(proof: any): void;
 }
 
+/**
+ * Checks a returned credential against the opening the holder keeps.
+ */
+export function checkCredential(expected: string): string;
+
+/**
+ * Decodes an evidence proof's public statement and computes its evidence digest.
+ */
+export function evidenceStatement(proof: string): string;
+
+/**
+ * Builds the `proof/evidence` witness and expected statement. The result holds the token and
+ * the salt; keep it on the device.
+ */
+export function evidenceWitness(request: string): string;
+
 export function initPanicHook(): void;
 
 export function initThreadPool(num_threads: number): Promise<any>;
 
-export function issuanceCommitment(credential: string, opening: string): string;
+/**
+ * WIP-103 context the issuer must return for this evidence digest (64 lowercase hex digits).
+ */
+export function ownershipContext(deployment: string, operation: string, issuer_schema_id: string, evidence_digest: string): string;
 
 export function startProofThreads(threads: number): Promise<any>;
 
@@ -86,12 +105,15 @@ export interface InitOutput {
     readonly __wbg_prover_free: (a: number, b: number) => void;
     readonly __wbg_verifier_free: (a: number, b: number) => void;
     readonly __wbg_wbg_rayon_poolbuilder_free: (a: number, b: number) => void;
+    readonly checkCredential: (a: number, b: number) => [number, number, number, number];
     readonly emailprover_getCircuit: (a: number) => [number, number, number, number];
     readonly emailprover_new: (a: number, b: number) => [number, number, number];
     readonly emailprover_proveBytes: (a: number, b: number) => [number, number, number, number];
+    readonly evidenceStatement: (a: number, b: number) => [number, number, number, number];
+    readonly evidenceWitness: (a: number, b: number) => [number, number, number, number];
     readonly initPanicHook: () => void;
     readonly initThreadPool: (a: number) => number;
-    readonly issuanceCommitment: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly ownershipContext: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly prover_getCircuit: (a: number) => [number, number, number, number];
     readonly prover_getNumConstraints: (a: number) => [number, number, number];
     readonly prover_getNumWitnesses: (a: number) => [number, number, number];
@@ -107,7 +129,7 @@ export interface InitOutput {
     readonly wbg_rayon_poolbuilder_numThreads: (a: number) => number;
     readonly wbg_rayon_poolbuilder_receiver: (a: number) => number;
     readonly wbg_rayon_start_worker: (a: number) => void;
-    readonly wasm_bindgen_cca0b067ce218329___convert__closures_____invoke___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined_______true_: (a: number, b: number, c: number, d: number) => void;
+    readonly wasm_bindgen_7a0cb6651925dc24___convert__closures_____invoke___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined_______true_: (a: number, b: number, c: number, d: number) => void;
     readonly memory: WebAssembly.Memory;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

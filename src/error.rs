@@ -50,6 +50,15 @@ impl Error {
         Self::new(StatusCode::NOT_FOUND, code, message, false)
     }
 
+    /// The request is well formed, but its evidence or policy check failed.
+    pub const fn unprocessable(code: &'static str, message: &'static str) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, message, false)
+    }
+
+    pub const fn gone(code: &'static str, message: &'static str) -> Self {
+        Self::new(StatusCode::GONE, code, message, true)
+    }
+
     pub const fn conflict(code: &'static str, message: &'static str, retryable: bool) -> Self {
         Self::new(StatusCode::CONFLICT, code, message, retryable)
     }

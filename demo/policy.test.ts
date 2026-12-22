@@ -14,12 +14,16 @@ const trusted = { issuer: { x: "10", y: "20" }, issuerSchemaId: 65001, holder: "
 const toLittleEndianHex = (value: bigint | number | string) =>
   BigInt(value).toString(16).padStart(64, "0").match(/../g)!.reverse().join("");
 
-function sampleProof(discloseEmail = false) {
-  const inputs = circuitRequest({ ...request, discloseEmail }, "alice@research.example");
+function sampleProof(discloseEmail = false, genesisIssuedAtMin?: string) {
+  const inputs = circuitRequest(
+    { ...request, discloseEmail, genesisIssuedAtMin },
+    "alice@research.example",
+  );
   const publicValues = [
     inputs.nonce,
     inputs.audience,
     inputs.now,
+    inputs.genesis_issued_at_min,
     inputs.domain_len,
     ...inputs.domain,
     discloseEmail ? 1 : 0,
@@ -52,15 +56,26 @@ describe("public input policy", () => {
     expect(() => checkPublicInputs(sampleProof(true), request, trusted)).toThrow();
   });
 
+  test("the genesis minimum must equal the requested one", () => {
+    const required = { ...request, genesisIssuedAtMin: "1700000000" };
+    expect(checkPublicInputs(sampleProof(false, "1700000000"), required, trusted).valid).toBe(true);
+    // A proof made without the bound (min 0) or with a weaker bound must not satisfy the request.
+    expect(() => checkPublicInputs(sampleProof(), required, trusted)).toThrow();
+    expect(() => checkPublicInputs(sampleProof(false, "1699999999"), required, trusted)).toThrow();
+    // An omitted requirement means 0.
+    expect(() => checkPublicInputs(sampleProof(false, "1700000000"), request, trusted)).toThrow();
+  });
+
   const tamperedIndices = [
     ["nonce", 0],
     ["audience", 1],
     ["time", 2],
-    ["domain", 4],
-    ["disclosure", 67],
-    ["issuer", 165],
-    ["schema", 167],
-    ["root", 168],
+    ["genesis minimum", 3],
+    ["domain", 5],
+    ["disclosure", 68],
+    ["issuer", 166],
+    ["schema", 168],
+    ["root", 169],
   ] as const;
 
   for (const [name, index] of tamperedIndices) {
@@ -73,9 +88,9 @@ describe("public input policy", () => {
 
   test("rejects hidden email data and non-canonical input bytes", () => {
     const value = sampleProof();
-    value.public_inputs[69] = toLittleEndianHex(97);
+    value.public_inputs[70] = toLittleEndianHex(97);
     expect(() => checkPublicInputs(value, request, trusted)).toThrow();
-    value.public_inputs[69] = "00";
+    value.public_inputs[70] = "00";
     expect(() => checkPublicInputs(value, request, trusted)).toThrow();
   });
 });

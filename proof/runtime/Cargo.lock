@@ -1423,11 +1423,14 @@ dependencies = [
  "base64 0.22.1",
  "ciborium",
  "js-sys",
+ "num-bigint 0.4.8",
  "provekit-wasm",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "taceo-ark-babyjubjub",
  "taceo-eddsa-babyjubjub",
+ "toml",
  "wasm-bindgen",
  "world-id-primitives",
 ]
@@ -4443,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "world-id-primitives"
-version = "0.23.0"
+version = "0.30.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",

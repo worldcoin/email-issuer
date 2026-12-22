@@ -43,24 +43,6 @@ impl ProveKit {
         Self { cli }
     }
 
-    pub async fn prove(
-        &self,
-        prover: &Path,
-        witness: &Path,
-        output: &Path,
-        limit: Duration,
-    ) -> Result<(), ProveKitError> {
-        let mut command = Command::new(&self.cli);
-        command
-            .args(["prove", "--prover"])
-            .arg(prover)
-            .arg("--input")
-            .arg(witness)
-            .arg("--out")
-            .arg(output);
-        run_quiet(&mut command, limit).await
-    }
-
     pub async fn verify(
         &self,
         verifier: &Path,
@@ -81,6 +63,7 @@ async fn run_quiet(command: &mut Command, limit: Duration) -> Result<(), ProveKi
     let status = timeout(
         limit,
         command
+            .env_clear()
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)

@@ -3,13 +3,13 @@ use crate::{
     error::{Error, Result},
     routes,
     services::{
-        google::Google,
-        issuance::Issuance,
+        evidence::EvidenceVerifier,
         issuer::Issuer,
+        jwks::TrustedKeys,
         ownership::Ownership,
         provekit::ProveKit,
-        reservations::{EmailUniqueness, KeyedHashUniqueness, Reservations},
-        sessions::{Sessions, now},
+        reservations::{EmailUniqueness, KeyedHashUniqueness},
+        storage::Storage,
     },
 };
 use axum::{
@@ -19,26 +19,21 @@ use axum::{
     middleware::{self, Next},
     response::Response,
 };
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tower_http::{cors::CorsLayer, set_header::SetResponseHeaderLayer};
 
-const MAX_REQUEST_BODY_BYTES: usize = 2_000_000;
+/// Either an evidence proof with public inputs or a Base64 ownership proof.
+const MAX_REQUEST_BODY_BYTES: usize = 1_600_000;
 const HTTP_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct AppState {
     pub config: Config,
-    pub google: Option<Google>,
     pub issuer: Issuer,
-    pub issuance: Issuance,
+    pub evidence: EvidenceVerifier,
     pub ownership: Ownership,
     pub uniqueness: Arc<dyn EmailUniqueness>,
-    pub reservations: Mutex<Reservations>,
-    pub sessions: Mutex<Sessions>,
+    pub storage: Storage,
 }
 
 impl AppState {
@@ -51,10 +46,6 @@ impl AppState {
             .build()?;
 
         let require_secrets = config.requires_provisioned_secrets();
-        let google = config
-            .google_client
-            .clone()
-            .map(|client| Google::new(client, http.clone()));
         let issuer = Issuer::load_or_create(
             config.issuer_secret_signing_key.clone(),
             &config.private_dir,
@@ -65,7 +56,11 @@ impl AppState {
             &config.private_dir,
             require_secrets,
         )?);
-        let issuance = Issuance::new(&config).await?;
+        let evidence = EvidenceVerifier::new(
+            ProveKit::new(config.provekit_cli.clone()),
+            config.evidence_verifier.clone(),
+            TrustedKeys::new(config.google_jwks_url.clone(), http.clone()),
+        );
         let ownership = Ownership {
             provekit: ProveKit::new(config.provekit_cli.clone()),
             verifier: config.ownership_key.clone(),
@@ -74,25 +69,13 @@ impl AppState {
         };
 
         Ok(Self {
+            storage: Storage::open(config.dynamodb_table.as_deref()).await?,
             config,
-            google,
             issuer,
-            issuance,
+            evidence,
             ownership,
             uniqueness,
-            reservations: Mutex::new(Reservations::default()),
-            sessions: Mutex::new(Sessions::default()),
         })
-    }
-
-    pub fn lock_sessions(&self) -> MutexGuard<'_, Sessions> {
-        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn lock_reservations(&self) -> MutexGuard<'_, Reservations> {
-        self.reservations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -163,15 +146,19 @@ pub async fn run(address: SocketAddr, state: AppState) -> anyhow::Result<()> {
         let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
         loop {
             interval.tick().await;
-            cleaner_state.lock_sessions().prune();
-            cleaner_state.lock_reservations().prune_expired(now());
+            cleaner_state.storage.prune();
         }
     });
 
+    let refresh_state = Arc::clone(&state);
+    let refresh = tokio::spawn(async move {
+        refresh_state.evidence.keys.refresh_in_background().await;
+    });
     let result = axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown())
         .await;
     cleanup.abort();
+    refresh.abort();
 
     Ok(result?)
 }

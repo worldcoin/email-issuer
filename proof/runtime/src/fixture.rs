@@ -1,6 +1,7 @@
 use crate::credential::{
-    build_signed_credential, CredentialParams, PublicKeyCoords, CATEGORY_WORK, DEFAULT_WORK_SCHEMA,
+    build_signed_credential, CredentialParams, PublicKeyCoords, DEFAULT_WORK_SCHEMA,
 };
+use crate::email::email_commitment;
 use eddsa_babyjubjub::EdDSAPrivateKey;
 use serde_json::{json, Value};
 use world_id_primitives::{
@@ -39,17 +40,17 @@ pub fn fixture() -> Value {
     let factor = FieldElement::from(123_456_789_u64);
     let leaf_index = 1_u64;
     let now = 1_794_873_600;
+    let email_salt = FieldElement::from(987_654_321_u64);
 
     let credential = build_signed_credential(
         &issuer,
-        FIXTURE_EMAIL,
+        email_commitment(FIXTURE_EMAIL, email_salt).expect("fixture email is canonical"),
         CredentialParams {
             issuer_schema_id: DEFAULT_WORK_SCHEMA,
             subject: Credential::compute_sub(leaf_index, factor),
             genesis_issued_at: now,
             expires_at: 1_924_992_000,
             verified_at: now,
-            category_mask: CATEGORY_WORK,
         },
         Some(1),
     )
@@ -74,7 +75,7 @@ pub fn fixture() -> Value {
         "email": FIXTURE_EMAIL,
         "domain": FIXTURE_DOMAIN,
         "issuerSchemaId": DEFAULT_WORK_SCHEMA,
-        "categoryMask": CATEGORY_WORK,
+        "emailSalt": email_salt.to_string(),
         "credential": credential,
         "factor": factor.to_string(),
         "issuer": PublicKeyCoords::from(&issuer.public()),

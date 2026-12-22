@@ -29,7 +29,7 @@ COPY proof/artifacts.json proof/artifacts.json
 COPY proof/circuit proof/circuit
 COPY proof/email-claims proof/email-claims
 COPY proof/live-circuit proof/live-circuit
-COPY proof/issuance proof/issuance
+COPY proof/evidence proof/evidence
 COPY artifacts artifacts
 COPY sdk/runtime/email_poc_runtime_bg.wasm sdk/runtime/email_poc_runtime_bg.wasm
 RUN bun run check:artifacts
@@ -65,13 +65,12 @@ WORKDIR /app
 COPY --from=base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /email-issuer /app/email-issuer
 COPY --from=proof-tools /app/proof/.tools/bin/provekit-cli /app/provekit-cli
-COPY --from=verify-artifacts /app/artifacts/issuance.pkp /app/artifacts/issuance.pkv /app/artifacts/ownership.pkv /app/artifacts/
+COPY --from=verify-artifacts /app/artifacts/evidence.pkv /app/artifacts/ownership.pkv /app/artifacts/
 
 ENV LISTEN_ADDR=0.0.0.0:4180 \
     PROVEKIT_CLI=/app/provekit-cli \
     OWNERSHIP_KEY=/app/artifacts/ownership.pkv \
-    ISSUANCE_PROVER=/app/artifacts/issuance.pkp \
-    ISSUANCE_VERIFIER=/app/artifacts/issuance.pkv \
+    EVIDENCE_VERIFIER=/app/artifacts/evidence.pkv \
     PRIVATE_DIR=/tmp/email-issuer \
     LOG_FORMAT=json \
     RUST_LOG=email_issuer=info

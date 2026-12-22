@@ -4,11 +4,9 @@ import {
   isValidDomain,
   randomField,
   type Fixture,
-  type IssuanceRecord,
   type ProofRequest,
   type PublicKeyCoords,
 } from "../sdk/types";
-import { createGoogleKeyFetcher, verifyIssuance, type GoogleKeyFetcher } from "./issuance";
 import { checkPublicInputs } from "./policy";
 import {
   checkCommitment,
@@ -36,7 +34,6 @@ export interface VerifierOptions {
   walletOrigin?: string;
   issuerUrl?: string;
   validRoot?: (root: string) => Promise<boolean>;
-  googleKeys?: GoogleKeyFetcher;
 }
 
 async function ensureRequiredFiles(paths: readonly string[]) {
@@ -70,12 +67,10 @@ export async function startVerifier(options: VerifierOptions = {}) {
     verifierKey("email"),
     verifierKey("live-email"),
     verifierKey("ownership"),
-    verifierKey("issuance"),
   ]);
 
   const fixture = (await Bun.file(fixturePath).json()) as Fixture;
   const validRoot = options.validRoot ?? isStagingRootValid;
-  const keys = options.googleKeys ?? createGoogleKeyFetcher();
   const allowedOrigin = options.walletOrigin ?? process.env.WALLET_ORIGIN ?? "http://localhost:4173";
   const issuerUrl = options.issuerUrl ?? process.env.ISSUER_URL ?? "http://localhost:4180";
   const port = resolvePort(options.port);
@@ -90,22 +85,6 @@ export async function startVerifier(options: VerifierOptions = {}) {
   const configured = (await metadataResponse.json()) as IssuerMetadata;
   const requests = new Map<string, PendingVerification>();
 
-  const handleIssuanceVerify = async (request: Request) => {
-    if (!configured.googleClientId) {
-      throw new HttpError(503, "The email issuer has no Google client configured.");
-    }
-    const record = (await request.json()) as IssuanceRecord;
-    const verified = await verifyIssuance(record, {
-      clientId: configured.googleClientId,
-      issuer: configured.issuer,
-      allowedSchemaIds: [configured.schemas.work, configured.schemas.school],
-      cli,
-      verifier: verifierKey("issuance"),
-      keys,
-    });
-    return Response.json(verified);
-  };
-
   const handleProofRequest = async (request: Request, audienceOrigin: string) => {
     const input = (await request.json()) as {
       domain?: unknown;
@@ -113,6 +92,7 @@ export async function startVerifier(options: VerifierOptions = {}) {
       issuerSchemaId?: unknown;
       accountRoot?: unknown;
       holderCommitment?: unknown;
+      genesisIssuedAtMin?: unknown;
     };
     if (
       !input ||
@@ -122,6 +102,14 @@ export async function startVerifier(options: VerifierOptions = {}) {
       typeof input.discloseEmail !== "boolean"
     ) {
       throw new HttpError(400, "Enter a lowercase domain and a disclosure choice.");
+    }
+    const genesisIssuedAtMin = input.genesisIssuedAtMin ?? 0;
+    if (
+      typeof genesisIssuedAtMin !== "number" ||
+      !Number.isSafeInteger(genesisIssuedAtMin) ||
+      genesisIssuedAtMin < 0
+    ) {
+      throw new HttpError(400, "Invalid minimum enrollment time.");
     }
 
     const live = input.holderCommitment !== undefined;
@@ -164,6 +152,7 @@ export async function startVerifier(options: VerifierOptions = {}) {
       nonce,
       audience,
       now: String(now),
+      genesisIssuedAtMin: String(genesisIssuedAtMin),
       domain: input.domain,
       discloseEmail: input.discloseEmail,
       issuerSchemaId,
@@ -238,9 +227,7 @@ export async function startVerifier(options: VerifierOptions = {}) {
           return new Response(null, { status: 204, headers: corsHeaders(allowedOrigin) });
         }
 
-        if (url.pathname === "/api/email-poc/issuance/verify" && request.method === "POST") {
-          response = await handleIssuanceVerify(request);
-        } else if (url.pathname === "/api/email-poc/request" && request.method === "POST") {
+        if (url.pathname === "/api/email-poc/request" && request.method === "POST") {
           response = await handleProofRequest(request, url.origin);
         } else if (url.pathname === "/api/email-poc/verify" && request.method === "POST") {
           response = await handleProofVerify(request);

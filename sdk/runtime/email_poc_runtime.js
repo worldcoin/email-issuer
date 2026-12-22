@@ -207,6 +207,85 @@ export class Verifier {
 }
 if (Symbol.dispose) Verifier.prototype[Symbol.dispose] = Verifier.prototype.free;
 
+/**
+ * Checks a returned credential against the opening the holder keeps.
+ * @param {string} expected
+ * @returns {string}
+ */
+export function checkCredential(expected) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(expected, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.checkCredential(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeObject(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * Decodes an evidence proof's public statement and computes its evidence digest.
+ * @param {string} proof
+ * @returns {string}
+ */
+export function evidenceStatement(proof) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(proof, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.evidenceStatement(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeObject(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * Builds the `proof/evidence` witness and expected statement. The result holds the token and
+ * the salt; keep it on the device.
+ * @param {string} request
+ * @returns {string}
+ */
+export function evidenceWitness(request) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(request, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.evidenceWitness(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeObject(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
 export function initPanicHook() {
     wasm.initPanicHook();
 }
@@ -221,37 +300,46 @@ export function initThreadPool(num_threads) {
 }
 
 /**
- * @param {string} credential
- * @param {string} opening
+ * WIP-103 context the issuer must return for this evidence digest (64 lowercase hex digits).
+ * @param {string} deployment
+ * @param {string} operation
+ * @param {string} issuer_schema_id
+ * @param {string} evidence_digest
  * @returns {string}
  */
-export function issuanceCommitment(credential, opening) {
-    let deferred4_0;
-    let deferred4_1;
+export function ownershipContext(deployment, operation, issuer_schema_id, evidence_digest) {
+    let deferred6_0;
+    let deferred6_1;
     try {
-        let ptr0, len0, ptr1, len1;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
         try {
-            ptr0 = passStringToWasm0(credential, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr0 = passStringToWasm0(deployment, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(opening, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr1 = passStringToWasm0(operation, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(issuer_schema_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(evidence_digest, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
             if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.issuanceCommitment(ptr0, len0, ptr1, len1);
-        var ptr3 = ret[0];
-        var len3 = ret[1];
+        const ret = wasm.ownershipContext(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+        var ptr5 = ret[0];
+        var len5 = ret[1];
         if (ret[3]) {
-            ptr3 = 0; len3 = 0;
+            ptr5 = 0; len5 = 0;
             throw takeObject(ret[2]);
         }
-        deferred4_0 = ptr3;
-        deferred4_1 = len3;
-        return getStringFromWasm0(ptr3, len3);
+        deferred6_0 = ptr5;
+        deferred6_1 = len5;
+        return getStringFromWasm0(ptr5, len5);
     } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
     }
 }
 
@@ -460,7 +548,7 @@ function __wbg_get_imports(memory) {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen_cca0b067ce218329___convert__closures_____invoke___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined_______true_(a, state0.b, arg0, arg1);
+                        return wasm_bindgen_7a0cb6651925dc24___convert__closures_____invoke___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined_______true_(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -673,8 +761,8 @@ function __wbg_get_imports(memory) {
     };
 }
 
-function wasm_bindgen_cca0b067ce218329___convert__closures_____invoke___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen_cca0b067ce218329___convert__closures_____invoke___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined___js_sys_5975329637db156a___Function_fn_wasm_bindgen_cca0b067ce218329___JsValue_____wasm_bindgen_cca0b067ce218329___sys__Undefined_______true_(arg0, arg1, addHeapObject(arg2), addHeapObject(arg3));
+function wasm_bindgen_7a0cb6651925dc24___convert__closures_____invoke___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen_7a0cb6651925dc24___convert__closures_____invoke___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined___js_sys_5632a942b79d1bd0___Function_fn_wasm_bindgen_7a0cb6651925dc24___JsValue_____wasm_bindgen_7a0cb6651925dc24___sys__Undefined_______true_(arg0, arg1, addHeapObject(arg2), addHeapObject(arg3));
 }
 
 const EmailProverFinalization = (typeof FinalizationRegistry === 'undefined')
