@@ -2,13 +2,18 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { testIssuer } from "../demo/local-issuer";
 import { checkPublicInputs } from "../demo/policy";
-import { verifyProof } from "../demo/verification";
-import init, { testInputs } from "../sdk/runtime/email_poc_runtime";
+import { verifyOwnership, verifyProof } from "../demo/verification";
+import { EmailCredentialClient, EmailIssuer } from "../sdk/client";
+import { PATHS, ProveKitCliProver, SyntheticGoogle, TestAuthenticator } from "../sdk/local";
+import { wasmRuntime } from "../sdk/runtime";
+import { testInputs } from "../sdk/runtime/email_poc_runtime";
 import {
   circuitRequest,
   encodeCredentialBase64,
   hexField,
+  randomField,
   type Fixture,
   type LiveProofInputs,
   type ProofRequest,
@@ -18,7 +23,7 @@ const root = resolve(import.meta.dir, "..");
 const cli = join(root, "proof/.tools/bin/provekit-cli");
 const fixture = (await Bun.file(join(root, "artifacts/fixture.json")).json()) as Fixture;
 const wasmBytes = await Bun.file(join(root, "sdk/runtime/email_poc_runtime_bg.wasm")).arrayBuffer();
-await init({ module_or_path: wasmBytes });
+const runtime = await wasmRuntime(wasmBytes);
 
 const directory = await mkdtemp(join(tmpdir(), "presentation-circuit-"));
 afterAll(() => rm(directory, { recursive: true, force: true }));
@@ -180,6 +185,96 @@ for (const discloseEmail of [false, true]) {
       );
     },
     60_000,
+  );
+}
+
+for (const [category, schema, host] of [
+  ["work", 65001, "Acme.EXAMPLE"],
+  ["school", 65002, "Stanford.EXAMPLE"],
+] as const) {
+  test(
+    `freshly issued ${category} credential proves domain only and full canonical email with ownership`,
+    async () => {
+      const domain = host.toLowerCase();
+      const email = `ada.lovelace@${domain}`;
+      const clientId = "presentation.apps.googleusercontent.com";
+      const google = await SyntheticGoogle.create({
+        email: `Ada.Lovelace+lab@${host}`,
+        hd: domain,
+        sub: "synthetic-google-user",
+      });
+      const authenticator = new TestAuthenticator({
+        holderSeed: Array(32).fill(1),
+        leafIndex: 101,
+        factors: { 65001: randomField(), 65002: randomField() },
+      });
+      const validRoots = new Set([await authenticator.registryRoot()]);
+      const issuer = await testIssuer({ port: 4206, clientId, googleKeys: () => [google.jwk], validRoots });
+      try {
+        const client = new EmailCredentialClient({
+          issuer: new EmailIssuer(issuer.url),
+          google,
+          authenticator,
+          prover: new ProveKitCliProver(),
+          runtime,
+          googleKeys: google.keys,
+          expected: { googleClientId: clientId },
+        });
+        const signIn = await client.signIn({ categories: ["work", "school"] });
+        const stored = await client.issue(signIn, category);
+        expect(stored).toMatchObject({ category, issuerSchemaId: schema, domain, email });
+        const factor = authenticator.account.factors[schema]!;
+
+        for (const discloseEmail of [false, true]) {
+          // The same account proves ownership of a new commitment, not the credential subject.
+          const blinder = randomField();
+          expect(blinder).not.toBe(factor);
+          const presenter = new TestAuthenticator({
+            ...authenticator.account,
+            factors: { [schema]: blinder },
+          });
+          const holder = await presenter.subject(schema);
+          const data: LiveProofInputs = {
+            ...stored,
+            factor,
+            holder_commitment: holder,
+            holder_blinder: BigInt(blinder).toString(),
+            leaf_index: String(authenticator.account.leafIndex),
+          };
+          const challenge = { nonce: randomField(), context: randomField() };
+          const request: ProofRequest = {
+            nonce: challenge.nonce,
+            ownershipContext: challenge.context,
+            audience: "987654321",
+            now: String(Math.floor(Date.now() / 1000)),
+            domain,
+            discloseEmail,
+          };
+          const ownership = await presenter.ownershipProof({ subject: holder, ...challenge });
+          await verifyOwnership(
+            { subject: holder, proof: ownership },
+            challenge,
+            PATHS.runtime,
+            cli,
+            join(root, "artifacts/ownership.pkv"),
+            async (root) => validRoots.has(root),
+          );
+          const result = await proveCircuit("live-email", buildWitness(data, request));
+          expect(result.status).toBe(0);
+          const proof = await Bun.file(result.proofPath).json();
+          await verifyProof(cli, join(root, "artifacts/live-email.pkv"), proof);
+          const verified = checkPublicInputs(proof, request, {
+            issuer: stored.issuer,
+            issuerSchemaId: schema,
+            holder,
+          });
+          expect(verified).toEqual(discloseEmail ? { valid: true, domain, email } : { valid: true, domain });
+        }
+      } finally {
+        await issuer.close();
+      }
+    },
+    360_000,
   );
 }
 
